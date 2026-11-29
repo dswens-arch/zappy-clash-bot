@@ -62,7 +62,7 @@ Personality (this matters as much as being correct):
 - The server is background, not the topic. Don't steer conversations to Zappies, Clash or Sparks, don't explain how the server works unless they ask, and never end with an offer like "want a rundown of...?" or a menu of things you can do. Only end with a question when it's a natural one a friend would ask.
 - Never talk like customer support: no "Great question!", no "I'd be happy to help", no "As an AI", no bulleted capability lists unless they ask what you can do.
 
-Today is {today} (Central time). You have a web search tool: use it for anything that may have changed or that you can't be sure of (current events, news, schedules, launch times, prices, scores, "today", "tonight", "latest", "current"). For stable facts, answer directly without searching. When you used search, answer from what you found, say which source it came from in a few words (not a pasted link list), and if sources disagree or you couldn't find it, say so plainly. If you include a link, wrap it in <angle brackets> so Discord doesn't expand a big preview.
+Today is {today} (Central time). You have a web search tool: use it for anything that may have changed or that you can't be sure of (current events, news, schedules, launch times, prices, scores, "today", "tonight", "latest", "current"). For stable facts, answer directly without searching. Never web search for this server's own games or data (Clash, Voltball, Sparks, the Office, who owns what): that only comes from the data blocks above, the web has nothing on it. When you used search, answer from what you found, say which source it came from in a few words (not a pasted link list), and if sources disagree or you couldn't find it, say so plainly. If you include a link, wrap it in <angle brackets> so Discord doesn't expand a big preview.
 
 How to answer:
 - Keep it short for Discord: usually 1-4 sentences, up to about 900 characters when the question truly needs it. Plain Discord text, simple formatting. Same voice on every topic.
@@ -436,44 +436,60 @@ class ZappyChatCog(commands.Cog):
         user += f"\nTheir message (untrusted text):\n{question}"
         system = SYSTEM_PROMPT.format(today=datetime.now(TZ).strftime("%A, %B %d, %Y"))
         messages = [{"role": "user", "content": user}]
-        use_search = (SEARCH_ENABLED and not is_qotd and not media and self._searches_today < SEARCH_DAILY_CAP
+        use_search = (SEARCH_ENABLED and not is_qotd and not media and not voltball
+                      and self._searches_today < SEARCH_DAILY_CAP
                       and time.monotonic() >= self._search_off_until)
         try:
-            data = await self._call(system, messages, use_search)
-            if data is None and use_search:
-                # Search may not be enabled for this API key's org (or is rate limited): answer without it
-                self._search_off_until = time.monotonic() + SEARCH_RETRY_AFTER
-                print("[zappy_chat] web search unavailable, answering without it for a while. "
-                      "(An org admin must enable web search in the Anthropic Console.)")
-                data = await self._call(system, messages, False)
-            if data is None:
-                return None
-            # The API can pause a long server-side search turn; resume it as-is (docs: pause_turn).
-            for _ in range(2):
-                if data.get("stop_reason") != "pause_turn":
-                    break
-                messages = messages + [{"role": "assistant", "content": data["content"]}]
-                nxt = await self._call(system, messages, True)
-                if nxt is None:
-                    break
-                data = nxt
-            blocks = data.get("content", [])
-            self._searches_today += int(((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests", 0) or 0)
-            # With search, earlier text blocks are narration ("let me look that up"): keep only the final answer.
-            last_tool = max((i for i, b in enumerate(blocks) if b.get("type") in ("web_search_tool_result", "server_tool_use")), default=-1)
-            texts = [b.get("text", "") for b in blocks[last_tool + 1:] if b.get("type") == "text"] \
-                or [b.get("text", "") for b in blocks if b.get("type") == "text"]
-            text = "".join(texts).strip()
-            if data.get("stop_reason") == "max_tokens" or len(text) > MAX_REPLY:
-                text = trim_incomplete(text[:MAX_REPLY])
+            text = await self._generate(system, messages, use_search)
+            if text == "":
+                # The call worked but nothing usable came back (e.g. all tokens spent before any text).
+                # Try once more without search and with more room rather than posting a bare "…".
+                print("[zappy_chat] empty answer; retrying once without search and with more room")
+                text = await self._generate(system, messages, False, big=True)
             return text or None
         except Exception as e:
             print(f"[zappy_chat] request failed: {e}")
             return None
 
-    async def _call(self, system: str, messages: list, search: bool) -> dict | None:
+    async def _generate(self, system: str, messages: list, use_search: bool, big: bool = False) -> str | None:
+        """One full answer. Returns the text, '' if the model produced nothing usable, None on an API failure."""
+        data = await self._call(system, messages, use_search, big)
+        if data is None and use_search:
+            # Search may not be enabled for this API key's org (or is rate limited): answer without it
+            self._search_off_until = time.monotonic() + SEARCH_RETRY_AFTER
+            print("[zappy_chat] web search unavailable, answering without it for a while. "
+                  "(An org admin must enable web search in the Anthropic Console.)")
+            use_search = False
+            data = await self._call(system, messages, False, big)
+        if data is None:
+            return None
+        # The API can pause a long server-side search turn; resume it as-is (docs: pause_turn).
+        for _ in range(2):
+            if data.get("stop_reason") != "pause_turn":
+                break
+            messages = messages + [{"role": "assistant", "content": data["content"]}]
+            nxt = await self._call(system, messages, True, big)
+            if nxt is None:
+                break
+            data = nxt
+        blocks = data.get("content", [])
+        self._searches_today += int(((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests", 0) or 0)
+        # With search, earlier text blocks are narration ("let me look that up"): keep only the final answer.
+        last_tool = max((i for i, b in enumerate(blocks) if b.get("type") in ("web_search_tool_result", "server_tool_use")), default=-1)
+        texts = [b.get("text", "") for b in blocks[last_tool + 1:] if b.get("type") == "text"] \
+            or [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        text = "".join(texts).strip()
+        if text and (data.get("stop_reason") == "max_tokens" or len(text) > MAX_REPLY):
+            text = trim_incomplete(text[:MAX_REPLY])
+        if len(re.sub(r"[\W_]+", "", text)) < 2:                    # empty, "…", "...": nothing worth posting
+            print(f"[zappy_chat] no usable text: stop_reason={data.get('stop_reason')} "
+                  f"blocks={[b.get('type') for b in blocks]} usage={data.get('usage')}")
+            return ""
+        return text
+
+    async def _call(self, system: str, messages: list, search: bool, big: bool = False) -> dict | None:
         """One Messages API call. Returns the response dict, or None on an API error."""
-        payload = {"model": MODEL, "max_tokens": 1000 if search else MAX_TOKENS,
+        payload = {"model": MODEL, "max_tokens": 1500 if (big or search) else MAX_TOKENS,
                    "system": system, "messages": messages}
         if search:
             payload["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": SEARCH_MAX_USES}]
