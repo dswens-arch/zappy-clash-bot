@@ -307,11 +307,29 @@ def roster_advice(mine_row: dict, mine: Optional[Side], opp: Optional[Side], sea
     return lines
 
 
+def _name_tokens(text: str) -> list[str]:
+    """'Ball Busters!' -> ['ball', 'buster'] (lowercase, punctuation out, plural s dropped)."""
+    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", text.lower())]
+
+
+def _name_in(team_name: str, question: str) -> bool:
+    """Is the team named in the question? Tolerates case, punctuation, plurals and 'BallBusters'."""
+    name, words = _name_tokens(team_name), _name_tokens(question)
+    if not name:
+        return False
+    n = len(name)
+    if any(words[i:i + n] == name for i in range(len(words) - n + 1)):
+        return True
+    squashed = "".join(name)                                  # 'ballbuster' vs the words 'ball buster' / 'ballbusters'
+    return len(squashed) >= 5 and any("".join(words[i:i + k]) == squashed
+                                      for i in range(len(words)) for k in (1, 2, 3) if i + k <= len(words))
+
+
 def build_voltball_block(guild_id: str, asker_id: int, mentioned_ids: list[int], question: str) -> Optional[str]:
     """Sync (runs in a thread). Returns the data block, or None if the question isn't about Voltball."""
     season, teams = _load_season_and_teams(str(guild_id))
     q = question.lower()
-    named = [t for t in teams if t["team_name"] and t["team_name"].lower() in q]
+    named = [t for t in teams if t["team_name"] and _name_in(t["team_name"], q)]
     if not (KEYWORDS.search(question) or named):
         return None
 
