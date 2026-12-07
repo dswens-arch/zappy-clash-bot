@@ -7,7 +7,7 @@ in. One message holds the garden; its picture is redrawn after actions.
 Buttons: Plant, Water, Tend, My flower. Replies are private.
 Schedule (Central): Monday 9am a new garden, 9am Tue-Sun a morning note,
 Sunday 6pm the final bloom with a thread of keepsakes. Nothing pings anyone.
-Admin testing: /bloom test  (fill, solo, next day, note, close, pause, reset)
+Admin testing: /bloom test  (fill, solo, next day, note, close, pause, stats, reset)
 
 Ownership is read from Supabase: Sparks from spark_holdings, Zappies from the
 wallet cache first, so presses don't add Algorand calls for known wallets.
@@ -283,6 +283,10 @@ class BloomCog(commands.Cog):
             channel = await self.channel_for(row)
             old_message = row.get("message_id")
             row["data"] = engine.new_garden(old["week"] + (1 if old["flowers"] else 0))
+            row["data"]["history"] = old.get("history", [])
+            if old["flowers"]:                      # kept so the experiment can be judged
+                row["data"]["history"].append(engine.week_stats(old))
+                print(f"[bloom] {engine.stats_line(row['data']['history'][-1])}")
             row["data"]["note_date"] = engine.now_central().date().isoformat()
             await self.post_garden(channel, row)
         if old_message:                             # retire last week's buttons
@@ -475,6 +479,7 @@ class BloomCog(commands.Cog):
         app_commands.Choice(name="Post the morning note now", value="note"),
         app_commands.Choice(name="Close the week (final bloom and keepsakes)", value="close"),
         app_commands.Choice(name="Pause or resume the automatic schedule", value="pause"),
+        app_commands.Choice(name="Show who came back (weekly numbers)", value="stats"),
         app_commands.Choice(name="Reset to an empty garden", value="reset"),
     ])
     async def test_cmd(self, interaction: discord.Interaction, action: app_commands.Choice[str]):
@@ -495,12 +500,15 @@ class BloomCog(commands.Cog):
             elif action.value == "pause":
                 g["paused"] = not g.get("paused")
                 msg = "The schedule is paused." if g["paused"] else "The schedule is running."
+            elif action.value == "stats":
+                weeks = g.get("history", [])[-8:] + [engine.week_stats(g)]
+                msg = "\n".join(engine.stats_line(w) for w in weeks) + " (this week so far)"
             elif action.value == "reset":
-                paused = g.get("paused", False)
+                paused, history = g.get("paused", False), g.get("history", [])
                 row["data"] = g = engine.new_garden(g["week"] + (1 if g["closed"] else 0))
-                g["paused"] = paused
+                g["paused"], g["history"] = paused, history
                 g["note_date"] = engine.now_central().date().isoformat()
-            if action.value not in ("note", "close"):
+            if action.value not in ("note", "close", "stats"):
                 await self.save(row)
         if action.value == "note":
             await self.post_note(interaction.guild_id)
@@ -508,7 +516,7 @@ class BloomCog(commands.Cog):
         elif action.value == "close":
             await self.bloom_week(interaction.guild_id)
             msg = "The week is closed. The bloom and keepsake thread are posted."
-        else:
+        elif action.value != "stats":
             await self.redraw(interaction.guild_id)
         await self.reply(interaction, msg)
 

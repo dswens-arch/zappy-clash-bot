@@ -30,7 +30,7 @@ def new_garden(week: int = 1) -> dict:
     return {"week": week, "start": monday.isoformat(), "day_offset": 0, "flowers": [],
             "waters": {}, "sparks_used": [], "solo": False, "closed": False,
             "log": [], "names": {}, "featured": [], "note_date": None,
-            "final_posted": False, "paused": False}
+            "final_posted": False, "paused": False, "history": []}
 
 
 def day_index(g: dict) -> int:
@@ -283,6 +283,21 @@ def morning_note(g: dict, clean=lambda s: s) -> str:
         lines.append("Halfway through the week. A little water goes a long way.")
     lines.append(f"**{goal_line(g)}.**")
     return "\n".join(lines)
+
+
+def week_stats(g: dict) -> dict:
+    """The experiment's one number: how many people came back on a third day."""
+    days: dict[str, set] = {}
+    for f in g["flowers"]:
+        days.setdefault(f["owner"], set()).add(f["day"])
+    for x in g.get("log", []):
+        days.setdefault(x["u"], set()).add(x["day"])
+    real = [d for user, d in days.items() if not user.startswith("test-")]
+    return {"week": g["week"], "people": len(real), "three_days": sum(len(d) >= 3 for d in real)}
+
+
+def stats_line(s: dict) -> str:
+    return f"Week {s['week']}: {s['people']} joined, {s['three_days']} came on 3 or more days."
 
 
 # ── Weekly schedule (Central time) ───────────────────────────────────────────
