@@ -4185,6 +4185,11 @@ async def on_ready():
     await bot.add_cog(ZappyDailyQuestionCog(bot, bot.supabase))
     print("⚡ Zappy Question of the Day cog loaded")
 
+    # The Bloom — cooperative garden prototype (see bloom_setup.sql; idle until /bloom setup)
+    from bloom_cog import BloomCog
+    await bot.add_cog(BloomCog(bot, bot.supabase))
+    print("⚡ The Bloom cog loaded")
+
     await tree.sync(guild=discord.Object(id=GUILD_ID))
     print(f"✅ Slash commands synced to guild {GUILD_ID}")
     await tree.sync()
