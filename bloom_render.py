@@ -15,6 +15,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+import bloom_art
 import bloom_engine as engine
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -24,19 +25,19 @@ LAMP_BOX = (1262, 722, 1336, 788)          # the lamp stays lit at dusk
 LAYOUT_W = 2212                            # plot coordinates are in this width
 OUTPUT_W = 1280
 CROWDED = 13          # above this many flowers, draw them smaller
+TAG_Y = (1128, 1500)   # number plates sit on each bed's wooden edge, off the soil
 MAX_DROPS = 5         # only flag the longest-waiting, so it reads at a glance
 
 THEME_NAME = "Winter garden"
 TITLE = "GROW IT TOGETHER"
 SUBTITLE = "Water a friend’s flower. The whole garden gets better."
 
-# (x, y, pixel scale) in fill order: scattered so early weeks look balanced
-PLOT_SPOTS = [
-    (1100, 1420, 4), (545, 1100, 3), (1665, 1100, 3), (600, 1445, 4), (1620, 1430, 4),
-    (300, 1085, 3), (1910, 1082, 3), (360, 1400, 4), (1850, 1395, 4), (790, 1082, 3),
-    (1420, 1085, 3), (840, 1425, 4), (1385, 1440, 4), (420, 1110, 3), (1790, 1110, 3),
-    (480, 1425, 4), (1740, 1415, 4), (670, 1090, 3), (1540, 1090, 3), (970, 1445, 4),
-]
+# (x, y, pixel scale) in fill order. Two long beds, ten plots each: the back bed
+# is one row, the front bed is staggered. Order spreads early flowers out.
+_BACK = [(340 + i * 166, 1062 if i % 2 else 1048, 3) for i in range(10)]
+_FRONT = [(305 + i * 178, 1452 if i % 2 else 1410, 3) for i in range(10)]
+PLOT_SPOTS = [spot for i in (4, 5, 2, 7, 0, 9, 3, 6, 1, 8)
+              for spot in ((_FRONT[i], _BACK[i]) if i % 2 == 0 else (_BACK[i], _FRONT[i]))]
 
 PAL = {"zolt": (255, 212, 56), "scorch": (255, 116, 68), "jinx": (52, 208, 150),
        "moss": (136, 196, 72), "glitch": (244, 80, 200), "null": (132, 104, 240)}
@@ -44,7 +45,15 @@ INK = (26, 24, 64)
 
 
 def font(size: int):
-    return ImageFont.truetype(os.path.join(ROOT, "fonts", "Poppins-Bold.ttf"), size)
+    """Pixel font (Jersey 10, open licence). It runs narrow, so size it up."""
+    return ImageFont.truetype(os.path.join(ROOT, "fonts", "Jersey10-Regular.ttf"), round(size * 1.25))
+
+
+def pen(img):
+    """A drawing context with hard-edged (unsmoothed) text."""
+    d = ImageDraw.Draw(img)
+    d.fontmode = "1"
+    return d
 
 
 def shade(c, f):
@@ -184,7 +193,30 @@ def flower_sprite(seed: int, water: int, types: list[str], levels: dict | None =
     return img, ox, oy
 
 
+def _surprise(f: dict):
+    """The bud or opened bloom for a flower, or None for seed, sprout and petals."""
+    types = engine.types_on(f)
+    if engine.is_bud(f):
+        return bloom_art.draw("bud", PAL[types[0]] if types else (196, 214, 255))
+    if f.get("form") not in engine.FORMS:
+        return None
+    img = bloom_art.draw(f["form"])
+    d, r = ImageDraw.Draw(img), random.Random(f["seed"])
+    for t in types:                      # Sparks keep reacting: more with water and boosts
+        for _ in range(engine.level(f, t) + f["water"] // 3):
+            x, y = r.randint(8, 101), r.randint(8, 77)
+            d.line([x - 2, y, x + 2, y], fill=PAL[t])
+            d.line([x, y - 2, x, y + 2], fill=PAL[t])
+    return img
+
+
 def sprite(g_flower: dict, u: int):
+    """(image, stem_base_x, stem_base_y) scaled for pixel size u."""
+    special = _surprise(g_flower)
+    if special is not None:
+        k = 2 if u > 1 else 1            # these are drawn larger than petal flowers
+        bx, by = bloom_art.BASE
+        return special.resize((special.width * k, special.height * k), Image.NEAREST), bx * k, by * k
     types = engine.types_on(g_flower)
     img, ox, oy = flower_sprite(g_flower["seed"], g_flower["water"], types,
                                 {t: engine.level(g_flower, t) for t in types})
@@ -238,7 +270,7 @@ def _fox(d, sx):
     rows = [".W.....W......", ".WW...WW......", ".WPWWWPW......", ".WWWWWWW......",
             ".WKWWWKW......", ".WWWKWWW...WW.", "..WWWWW...WWWW", "..WWWWWW..WWWW",
             ".WWWWWWWW.WWW.", ".WWWWWWWWWWW..", ".WW.WW.WWW...."]
-    _pixels(d, rows, int(950 * sx), int(765 * sx), 11,
+    _pixels(d, rows, int(950 * sx), int(668 * sx), 11,
             {"W": (246, 250, 255), "P": (255, 170, 196), "K": (36, 30, 52)})
 
 
@@ -280,7 +312,7 @@ def _jpeg(img) -> io.BytesIO:
 def render_garden(g: dict) -> io.BytesIO:
     bg = _background(THEME).copy()
     sx = bg.width / LAYOUT_W
-    d = ImageDraw.Draw(bg)
+    d = pen(bg)
     unlocked = {m["key"] for m in engine.progress(g)["marks"] if m["unlocked"]}
     if "grass" in unlocked:
         _grass(d, sx, g["week"])
@@ -288,8 +320,8 @@ def render_garden(g: dict) -> io.BytesIO:
         _fox(d, sx)
 
     placed = [(f, PLOT_SPOTS[f["no"] - 1]) for f in g["flowers"]]
-    if len(placed) > CROWDED:                             # shrink so 20 still reads
-        placed = [(f, (x, y, u - 1)) for f, (x, y, u) in placed]
+    if len(placed) > CROWDED:                             # back row shrinks so 20 still reads
+        placed = [(f, (x, y, u - 1 if y < 1200 else u)) for f, (x, y, u) in placed]
     placed.sort(key=lambda p: p[1][1])                    # back rows first
     for f, (x, y, u) in placed:
         img, ox, oy = sprite(f, u)
@@ -301,15 +333,16 @@ def render_garden(g: dict) -> io.BytesIO:
     dry = {f["no"] for f in waiting[:MAX_DROPS]} if not g["closed"] else set()
     for f, (x, y, u) in placed:
         X, Y = int(x * sx), int(y * sx)
-        if f["no"] in dry:
-            img, ox, oy = sprite(f, u)
-            cy = max(740, Y - oy + img.getbbox()[1] - 100)
-            d.ellipse([X - 46, cy, X + 46, cy + 92], fill=(255, 255, 255), outline=INK, width=6)
+        if f["no"] in dry:                      # beside the stem, clear of other rows
+            cx, cy = X + 62, Y - 74
+            d.ellipse([cx - 40, cy - 40, cx + 40, cy + 40], fill=(255, 255, 255), outline=INK, width=6)
             _pixels(d, ["....X....", "...XXX...", "...XXX...", "..XXXXX..", ".XXXXXXX.", ".XWXXXXX.",
                         "XXWXXXXXX", "XXXWXXXXX", ".XXXXXXX.", "..XXXXX.."],
-                    X - 27, cy + 15, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
-        d.ellipse([X - 30, Y + 16, X + 30, Y + 76], fill=INK, outline=(255, 255, 255), width=3)
-        d.text((X, Y + 46), str(f["no"]), font=font(32), fill=(255, 255, 255), anchor="mm")
+                    cx - 27, cy - 30, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
+    for f, (x, y, u) in placed:                # numbers last, so no drop hides one
+        X, top = int(x * sx), int(TAG_Y[y > 1200] * sx)
+        d.rounded_rectangle([X - 55, top, X + 55, top + 82], 18, fill=(255, 255, 255), outline=INK, width=7)
+        d.text((X, top + 41), str(f["no"]), font=font(74), fill=INK, anchor="mm")
 
     _header(d, bg.width, g)
     height = int(bg.height * OUTPUT_W / bg.width)
@@ -326,10 +359,14 @@ def render_card(g: dict, no: int) -> io.BytesIO:
     """Close-up of one flower: what it has and what it still needs."""
     f = engine.flower(g, no)
     card = Image.new("RGB", (800, 920), (22, 20, 46))
-    d = ImageDraw.Draw(card)
+    d = pen(card)
     d.text((48, 60), f"#{no} · {clean(f['name'])}", font=font(46), fill=(255, 214, 64), anchor="lm")
     left = 6 - len(f["tends"])
-    sub = engine.bloom_name(f) + (f" · {left} types from Giant" if f["tends"] and left else "")
+    if engine.is_bud(f):
+        hint = " · one more Spark type opens it" if f["tends"] else " · waiting for Sparks"
+    else:
+        hint = f" · {left} types from Giant" if f["tends"] and left else ""
+    sub = engine.bloom_name(f) + hint
     d.text((48, 118), sub, font=font(28), fill=(255, 255, 255), anchor="lm")
     img, _, _ = sprite(f, 1)
     crop = img.crop(img.getbbox())
@@ -364,7 +401,7 @@ def render_keepsake(g: dict, no: int) -> io.BytesIO:
     k = max(1, min(8, 520 // crop.width, 440 // crop.height))   # a seed stays seed-sized
     crop = crop.resize((crop.width * k, crop.height * k), Image.NEAREST)
     card.paste(crop, ((800 - crop.width) // 2, 600 - crop.height), crop)
-    d = ImageDraw.Draw(card)
+    d = pen(card)
 
     def text(x, y, s, size, fill, room=740):
         face = font(size)

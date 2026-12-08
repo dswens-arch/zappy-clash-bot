@@ -35,6 +35,17 @@ def _safe(name: str) -> str:
     return discord.utils.escape_markdown(name)
 
 
+def _openings(g: dict, since: int, uid: str) -> tuple[list[str], int | None]:
+    """Lines for buds that opened after log position `since`, yours first."""
+    new = [x for x in g["log"][since:] if x["kind"] == "open"]
+    new.sort(key=lambda x: x["u"] != uid)
+    lines = []
+    for x in new[:4]:
+        who = "Your" if x["u"] == uid else _safe(engine.name_of(g, x["u"])) + "'s"
+        lines.append(f"\U0001F381 **{who} bud opened into a {engine.FORMS[x['type']]}!**")
+    return lines, new[0]["no"] if new else None
+
+
 def _label(f: dict) -> str:
     return f"#{f['no']} {f['name']} · {engine.bloom_name(f)}"
 
@@ -120,7 +131,10 @@ class BloomCog(commands.Cog):
     async def load(self, guild_id) -> dict | None:
         res = await asyncio.to_thread(lambda: self.db.table("bloom_gardens").select("*")
                                       .eq("guild_id", str(guild_id)).limit(1).execute())
-        return res.data[0] if res.data else None
+        row = res.data[0] if res.data else None
+        if row:
+            engine.settle(row["data"])
+        return row
 
     async def save(self, row: dict):
         row["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -361,6 +375,7 @@ class BloomCog(commands.Cog):
                 return
             g = row["data"]
             before = {m["key"] for m in engine.progress(g)["marks"] if m["unlocked"]}
+            seen = len(g["log"])
             why = engine.water(g, uid, no)
             if not why:
                 engine.set_name(g, uid, interaction.user.display_name)
@@ -369,7 +384,8 @@ class BloomCog(commands.Cog):
             return await self.reply(interaction, why)
         self.schedule_redraw(interaction.guild_id)
         f = engine.flower(g, no)
-        grew = {1: "It sprouted!", 2: "It bloomed!"}.get(f["water"], "It grew a little taller.")
+        opened, _ = _openings(g, seen, uid)
+        grew = {1: "It sprouted!", 2: "It grew a bud!"}.get(f["water"], "It grew a little.")
         new = [m["label"] for m in engine.progress(g)["marks"] if m["unlocked"] and m["key"] not in before]
         tail = f"\U0001F389 You just unlocked **{', '.join(new)}** for everyone!" if new else engine.goal_line(g) + "."
         if f["tends"]:
@@ -377,7 +393,8 @@ class BloomCog(commands.Cog):
                 f"{'your' if u == uid else _safe(engine.name_of(g, u)) + chr(39) + 's'} {t.title()}"
                 for t, u in f["tends"].items())
             tail = f"✨ Sparks reacted and grew: {react}.\n{tail}"
-        await self.reply(interaction, f"\U0001F4A7 **You watered {f['name']}'s #{no}. {grew}**\n{tail}", g, no)
+        head = "".join(line + "\n" for line in opened)
+        await self.reply(interaction, f"{head}\U0001F4A7 **You watered {_safe(f['name'])}'s #{no}. {grew}**\n{tail}", g, no)
 
     async def handle_tend_menu(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -409,6 +426,7 @@ class BloomCog(commands.Cog):
             if not row:
                 return
             g = row["data"]
+            seen = len(g["log"])
             if no is None:
                 done = engine.tend_all(g, uid, sparks)
             else:
@@ -438,7 +456,9 @@ class BloomCog(commands.Cog):
             waiting = len(engine.available_sparks(g, sparks))
             tail = f" {waiting} still ready as more flowers get watered." if waiting else ""
             lines.append(f"**{len(done)} sent:** {len(done) - boosts} new types, {boosts} boosts.{tail}")
-        await self.reply(interaction, "✨ " + "\n".join(lines), g, done[0][0])
+        opened, shown = _openings(g, seen, uid)
+        await self.reply(interaction, "\n".join(opened + ["✨ " + lines[0]] + lines[1:]), g,
+                         shown or done[0][0])
 
     async def handle_mine(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -552,6 +572,7 @@ def fill(g: dict, count: int = 12) -> int:
                 g["log"].append({"day": today, "u": uid, "no": f["no"], "kind": "spark", "type": kind})
                 if random.random() < .25:
                     f["boosts"][kind] = [random.choice(others)]
+        engine.check_form(g, f)
     return added
 
 

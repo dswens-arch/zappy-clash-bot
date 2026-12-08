@@ -47,12 +47,57 @@ def my_flower(g: dict, user: str) -> dict | None:
     return next((f for f in g["flowers"] if f["owner"] == user), None)
 
 
+# ── Surprise blooms ──────────────────────────────────────────────────────────
+# A flower grows a closed bud. The first two Spark types it receives decide what
+# it opens into; pairs without a recipe open into the petal flower ("classic").
+# A bud that Sparks haven't opened becomes a Frost Lily with five waterers.
+# A form never changes once set.
+
+FORMS = {"saguaro": "Sunset Saguaro", "firework": "Firework Bloom", "lantern": "Lantern Vine",
+         "crystal": "Crystal Cluster", "bubble": "Bubble Blossom", "totem": "Glitch Totem",
+         "glowcap": "Glowcap Ring", "frost": "Frost Lily"}
+RECIPES = {("moss", "scorch"): "saguaro", ("scorch", "zolt"): "firework", ("jinx", "scorch"): "lantern",
+           ("null", "zolt"): "crystal", ("glitch", "null"): "bubble", ("glitch", "zolt"): "totem",
+           ("jinx", "moss"): "glowcap"}
+FROST_WATERERS = 5
+
+
+def is_bud(f: dict) -> bool:
+    return not f.get("form") and (f["water"] >= 2 or bool(f["tends"]))
+
+
+def check_form(g: dict, f: dict, announce: bool = True) -> str | None:
+    """Open the bud if it has earned it. Returns the new form's key, or None
+    (also None for a plain petal flower, which isn't a surprise to announce)."""
+    if f.get("form"):
+        return None
+    if len(f["tends"]) >= 2:
+        f["form"] = RECIPES.get(tuple(sorted(list(f["tends"])[:2])), "classic")
+    elif len(set(f["waterers"].values())) >= FROST_WATERERS:
+        f["form"] = "frost"
+    if f.get("form") not in FORMS:
+        return None
+    if announce:
+        _log(g, f["owner"], f["no"], "open", f["form"])
+    return f["form"]
+
+
+def settle(g: dict):
+    """Give flowers saved before surprise blooms existed their form, quietly."""
+    for f in g["flowers"]:
+        check_form(g, f, announce=False)
+
+
 def types_on(f: dict) -> list[str]:
     return [t for t in SPARK_TYPES if t in f["tends"]]
 
 
 def bloom_name(f: dict) -> str:
     n = len(f["tends"])
+    if f.get("form") in FORMS:
+        return ("Giant " if n >= 6 else "") + FORMS[f["form"]]
+    if is_bud(f):
+        return "Closed bud"
     if n >= 6:
         return "Giant bloom"
     if n >= 3:
@@ -129,6 +174,7 @@ def water(g: dict, user: str, no: int) -> str:
     mine = g["waters"].setdefault(user, {})
     mine[_today(g)] = mine.get(_today(g), 0) + 1
     _log(g, user, no, "water")
+    check_form(g, f)
     return ""
 
 
@@ -197,6 +243,7 @@ def tend(g: dict, user: str, no: int, sparks: list[dict]) -> tuple[str, bool] | 
         f["tends"][kind] = user
     g["sparks_used"].append(s["asset_id"])
     _log(g, user, no, "boost" if boost else "spark", kind)
+    check_form(g, f)
     return kind, boost
 
 
@@ -269,6 +316,11 @@ def morning_note(g: dict, clean=lambda s: s) -> str:
                     lines.append(say(x))
                     count -= 1
 
+        opened = [x for x in events if x["kind"] == "open"]
+        for x in opened[:3]:
+            owner = who(flower(g, x["no"])["owner"])
+            lines.append(f"\U0001F381 {owner}'s #{x['no']} bud opened into a **{FORMS[x['type']]}**.")
+        events = [x for x in events if x["kind"] != "open"]
         sparks = [x for x in events if x["kind"] != "water"]
         waters = [x for x in events if x["kind"] == "water"]
         pick(list(sparks), 2, lambda x: SPARK_LINES[x["type"]].format(who=who(x["u"]), what=what(x["no"])))
@@ -291,6 +343,8 @@ def week_stats(g: dict) -> dict:
     for f in g["flowers"]:
         days.setdefault(f["owner"], set()).add(f["day"])
     for x in g.get("log", []):
+        if x["kind"] == "open":
+            continue
         days.setdefault(x["u"], set()).add(x["day"])
     real = [d for user, d in days.items() if not user.startswith("test-")]
     return {"week": g["week"], "people": len(real), "three_days": sum(len(d) >= 3 for d in real)}
