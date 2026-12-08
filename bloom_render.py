@@ -32,8 +32,8 @@ SUBTITLE = "Water a friend’s flower. The whole garden gets better."
 
 # (x, y, pixel scale) in fill order. Two long beds, ten plots each: the back bed
 # is one row, the front bed is staggered. Order spreads early flowers out.
-_BACK = [(340 + i * 166, 1092 if i % 2 else 1078, 3) for i in range(10)]
-_FRONT = [(305 + i * 178, 1455 if i % 2 else 1375, 3) for i in range(10)]
+_BACK = [(340 + i * 166, 1062 if i % 2 else 1048, 3) for i in range(10)]
+_FRONT = [(305 + i * 178, 1468 if i % 2 else 1405, 3) for i in range(10)]
 PLOT_SPOTS = [spot for i in (4, 5, 2, 7, 0, 9, 3, 6, 1, 8)
               for spot in ((_FRONT[i], _BACK[i]) if i % 2 == 0 else (_BACK[i], _FRONT[i]))]
 
@@ -308,17 +308,16 @@ def render_garden(g: dict) -> io.BytesIO:
     dry = {f["no"] for f in waiting[:MAX_DROPS]} if not g["closed"] else set()
     for f, (x, y, u) in placed:
         X, Y = int(x * sx), int(y * sx)
-        if f["no"] in dry:
-            img, ox, oy = sprite(f, u)
-            cy = max(740, Y - oy + img.getbbox()[1] - 100)
-            d.ellipse([X - 46, cy, X + 46, cy + 92], fill=(255, 255, 255), outline=INK, width=6)
+        if f["no"] in dry:                      # beside the stem, clear of other rows
+            cx, cy = X + 62, Y - 74
+            d.ellipse([cx - 40, cy - 40, cx + 40, cy + 40], fill=(255, 255, 255), outline=INK, width=6)
             _pixels(d, ["....X....", "...XXX...", "...XXX...", "..XXXXX..", ".XXXXXXX.", ".XWXXXXX.",
                         "XXWXXXXXX", "XXXWXXXXX", ".XXXXXXX.", "..XXXXX.."],
-                    X - 27, cy + 15, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
+                    cx - 27, cy - 30, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
     for f, (x, y, u) in placed:                # numbers last, so no drop hides one
         X, Y = int(x * sx), int(y * sx)
-        d.ellipse([X - 30, Y + 16, X + 30, Y + 76], fill=INK, outline=(255, 255, 255), width=3)
-        d.text((X, Y + 46), str(f["no"]), font=font(32), fill=(255, 255, 255), anchor="mm")
+        d.rounded_rectangle([X - 55, Y + 4, X + 55, Y + 90], 18, fill=(255, 255, 255), outline=INK, width=7)
+        d.text((X, Y + 47), str(f["no"]), font=font(76), fill=INK, anchor="mm")
 
     _header(d, bg.width, g)
     height = int(bg.height * OUTPUT_W / bg.width)
