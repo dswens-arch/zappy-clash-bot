@@ -251,6 +251,7 @@ class BloomCog(commands.Cog):
             await self.save(row)
         channel = await self.channel_for(row)
         await channel.send(text[:2000], allowed_mentions=QUIET)
+        self.schedule_redraw(guild_id)          # a new day can mean new light
 
     async def bloom_week(self, guild_id):
         async with self._lock:
