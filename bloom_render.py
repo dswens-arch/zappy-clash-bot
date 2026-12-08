@@ -223,23 +223,43 @@ def sprite(g_flower: dict, u: int):
     return img.resize((img.width * u, img.height * u), Image.NEAREST), ox * u, oy * u
 
 
-@lru_cache(maxsize=4)
-def _background(theme: str):
-    """Dusk-tinted background with the lantern glow. Cached."""
+def light_for(g: dict) -> str:
+    """Bright Monday to Thursday, golden Friday and Saturday, evening for the bloom."""
+    day = engine.day_index(g)
+    if g["closed"] or day >= 6:
+        return "dusk"
+    return "golden" if day >= 4 else "day"
+
+
+# light: (colour the scene is multiplied by, how strongly the lantern glows)
+LIGHTS = {"day": (None, 0), "golden": ((255, 218, 184), 0.55), "dusk": ((84, 100, 168), 1)}
+
+
+@lru_cache(maxsize=6)
+def _background(theme: str, light: str):
+    """The background in that light, with the lantern glow after daytime. Cached."""
     im = Image.open(os.path.join(ROOT, "images", "bloom", f"{theme}.png")).convert("RGB")
+    tint, strength = LIGHTS[light]
+    if tint is None:
+        return im.convert("RGBA")
     sx = im.width / LAYOUT_W
-    dusk = ImageChops.multiply(im, Image.new("RGB", im.size, (84, 100, 168)))
+    scene = ImageChops.multiply(im, Image.new("RGB", im.size, tint))
+    if light == "golden":                # a peach sky, fading out above the beds
+        fade = Image.linear_gradient("L").resize((im.width, int(im.height * 0.6)))
+        sky = Image.new("L", im.size, 0)
+        sky.paste(fade.point(lambda v: (255 - v) * 55 // 100), (0, 0))
+        scene = Image.composite(Image.new("RGB", im.size, (255, 166, 128)), scene, sky)
     glow = Image.new("L", im.size, 0)
     d = ImageDraw.Draw(glow)
     cx, cy = int(LANTERN[0] * sx), int(LANTERN[1] * sx)
     for radius, v in [(330, 30), (230, 60), (150, 100), (80, 160)]:
-        d.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=v)
+        d.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=int(v * strength))
     glow = glow.filter(ImageFilter.GaussianBlur(60))
-    warm = ImageChops.screen(dusk, Image.new("RGB", im.size, (190, 120, 40)))
-    dusk = Image.composite(warm, dusk, glow)
+    warm = ImageChops.screen(scene, Image.new("RGB", im.size, (190, 120, 40)))
+    scene = Image.composite(warm, scene, glow)
     box = tuple(int(v * sx) for v in LAMP_BOX)
-    dusk.paste(im.crop(box), box[:2])
-    return dusk.convert("RGBA")
+    scene.paste(im.crop(box), box[:2])
+    return scene.convert("RGBA")
 
 
 def _pixels(d, rows, x, y, s, colors):
@@ -310,7 +330,7 @@ def _jpeg(img) -> io.BytesIO:
 
 
 def render_garden(g: dict) -> io.BytesIO:
-    bg = _background(THEME).copy()
+    bg = _background(THEME, light_for(g)).copy()
     sx = bg.width / LAYOUT_W
     d = pen(bg)
     unlocked = {m["key"] for m in engine.progress(g)["marks"] if m["unlocked"]}
@@ -394,7 +414,7 @@ def render_keepsake(g: dict, no: int) -> io.BytesIO:
     shown = people[:12]
     height = 820 + max(1, math.ceil(len(shown) / 2)) * 86 + (40 if len(people) > 12 else 0)
     card = Image.new("RGB", (800, height), (22, 20, 46))
-    scene = _background(THEME).crop((640, 600, 1920, 1655)).resize((752, 620), Image.LANCZOS)
+    scene = _background(THEME, "dusk").crop((640, 600, 1920, 1655)).resize((752, 620), Image.LANCZOS)
     card.paste(scene.convert("RGB"), (24, 24))
     img, _, _ = sprite(f, 1)
     crop = img.crop(img.getbbox())
