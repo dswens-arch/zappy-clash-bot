@@ -30,13 +30,12 @@ THEME_NAME = "Winter garden"
 TITLE = "GROW IT TOGETHER"
 SUBTITLE = "Water a friend’s flower. The whole garden gets better."
 
-# (x, y, pixel scale) in fill order: scattered so early weeks look balanced
-PLOT_SPOTS = [
-    (1100, 1420, 4), (545, 1100, 3), (1665, 1100, 3), (600, 1445, 4), (1620, 1430, 4),
-    (300, 1085, 3), (1910, 1082, 3), (360, 1400, 4), (1850, 1395, 4), (790, 1082, 3),
-    (1420, 1085, 3), (840, 1425, 4), (1385, 1440, 4), (420, 1110, 3), (1790, 1110, 3),
-    (480, 1425, 4), (1740, 1415, 4), (670, 1090, 3), (1540, 1090, 3), (970, 1445, 4),
-]
+# (x, y, pixel scale) in fill order. Two long beds, ten plots each: the back bed
+# is one row, the front bed is staggered. Order spreads early flowers out.
+_BACK = [(340 + i * 166, 1092 if i % 2 else 1078, 3) for i in range(10)]
+_FRONT = [(305 + i * 178, 1455 if i % 2 else 1375, 3) for i in range(10)]
+PLOT_SPOTS = [spot for i in (4, 5, 2, 7, 0, 9, 3, 6, 1, 8)
+              for spot in ((_FRONT[i], _BACK[i]) if i % 2 == 0 else (_BACK[i], _FRONT[i]))]
 
 PAL = {"zolt": (255, 212, 56), "scorch": (255, 116, 68), "jinx": (52, 208, 150),
        "moss": (136, 196, 72), "glitch": (244, 80, 200), "null": (132, 104, 240)}
@@ -44,7 +43,15 @@ INK = (26, 24, 64)
 
 
 def font(size: int):
-    return ImageFont.truetype(os.path.join(ROOT, "fonts", "Poppins-Bold.ttf"), size)
+    """Pixel font (Jersey 10, open licence). It runs narrow, so size it up."""
+    return ImageFont.truetype(os.path.join(ROOT, "fonts", "Jersey10-Regular.ttf"), round(size * 1.25))
+
+
+def pen(img):
+    """A drawing context with hard-edged (unsmoothed) text."""
+    d = ImageDraw.Draw(img)
+    d.fontmode = "1"
+    return d
 
 
 def shade(c, f):
@@ -238,7 +245,7 @@ def _fox(d, sx):
     rows = [".W.....W......", ".WW...WW......", ".WPWWWPW......", ".WWWWWWW......",
             ".WKWWWKW......", ".WWWKWWW...WW.", "..WWWWW...WWWW", "..WWWWWW..WWWW",
             ".WWWWWWWW.WWW.", ".WWWWWWWWWWW..", ".WW.WW.WWW...."]
-    _pixels(d, rows, int(950 * sx), int(765 * sx), 11,
+    _pixels(d, rows, int(950 * sx), int(668 * sx), 11,
             {"W": (246, 250, 255), "P": (255, 170, 196), "K": (36, 30, 52)})
 
 
@@ -280,7 +287,7 @@ def _jpeg(img) -> io.BytesIO:
 def render_garden(g: dict) -> io.BytesIO:
     bg = _background(THEME).copy()
     sx = bg.width / LAYOUT_W
-    d = ImageDraw.Draw(bg)
+    d = pen(bg)
     unlocked = {m["key"] for m in engine.progress(g)["marks"] if m["unlocked"]}
     if "grass" in unlocked:
         _grass(d, sx, g["week"])
@@ -288,8 +295,8 @@ def render_garden(g: dict) -> io.BytesIO:
         _fox(d, sx)
 
     placed = [(f, PLOT_SPOTS[f["no"] - 1]) for f in g["flowers"]]
-    if len(placed) > CROWDED:                             # shrink so 20 still reads
-        placed = [(f, (x, y, u - 1)) for f, (x, y, u) in placed]
+    if len(placed) > CROWDED:                             # back row shrinks so 20 still reads
+        placed = [(f, (x, y, u - 1 if y < 1200 else u)) for f, (x, y, u) in placed]
     placed.sort(key=lambda p: p[1][1])                    # back rows first
     for f, (x, y, u) in placed:
         img, ox, oy = sprite(f, u)
@@ -308,6 +315,8 @@ def render_garden(g: dict) -> io.BytesIO:
             _pixels(d, ["....X....", "...XXX...", "...XXX...", "..XXXXX..", ".XXXXXXX.", ".XWXXXXX.",
                         "XXWXXXXXX", "XXXWXXXXX", ".XXXXXXX.", "..XXXXX.."],
                     X - 27, cy + 15, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
+    for f, (x, y, u) in placed:                # numbers last, so no drop hides one
+        X, Y = int(x * sx), int(y * sx)
         d.ellipse([X - 30, Y + 16, X + 30, Y + 76], fill=INK, outline=(255, 255, 255), width=3)
         d.text((X, Y + 46), str(f["no"]), font=font(32), fill=(255, 255, 255), anchor="mm")
 
@@ -326,7 +335,7 @@ def render_card(g: dict, no: int) -> io.BytesIO:
     """Close-up of one flower: what it has and what it still needs."""
     f = engine.flower(g, no)
     card = Image.new("RGB", (800, 920), (22, 20, 46))
-    d = ImageDraw.Draw(card)
+    d = pen(card)
     d.text((48, 60), f"#{no} · {clean(f['name'])}", font=font(46), fill=(255, 214, 64), anchor="lm")
     left = 6 - len(f["tends"])
     sub = engine.bloom_name(f) + (f" · {left} types from Giant" if f["tends"] and left else "")
@@ -364,7 +373,7 @@ def render_keepsake(g: dict, no: int) -> io.BytesIO:
     k = max(1, min(8, 520 // crop.width, 440 // crop.height))   # a seed stays seed-sized
     crop = crop.resize((crop.width * k, crop.height * k), Image.NEAREST)
     card.paste(crop, ((800 - crop.width) // 2, 600 - crop.height), crop)
-    d = ImageDraw.Draw(card)
+    d = pen(card)
 
     def text(x, y, s, size, fill, room=740):
         face = font(size)
