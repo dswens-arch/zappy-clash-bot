@@ -15,6 +15,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+import bloom_art
 import bloom_engine as engine
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -192,7 +193,30 @@ def flower_sprite(seed: int, water: int, types: list[str], levels: dict | None =
     return img, ox, oy
 
 
+def _surprise(f: dict):
+    """The bud or opened bloom for a flower, or None for seed, sprout and petals."""
+    types = engine.types_on(f)
+    if engine.is_bud(f):
+        return bloom_art.draw("bud", PAL[types[0]] if types else (196, 214, 255))
+    if f.get("form") not in engine.FORMS:
+        return None
+    img = bloom_art.draw(f["form"])
+    d, r = ImageDraw.Draw(img), random.Random(f["seed"])
+    for t in types:                      # Sparks keep reacting: more with water and boosts
+        for _ in range(engine.level(f, t) + f["water"] // 3):
+            x, y = r.randint(8, 101), r.randint(8, 77)
+            d.line([x - 2, y, x + 2, y], fill=PAL[t])
+            d.line([x, y - 2, x, y + 2], fill=PAL[t])
+    return img
+
+
 def sprite(g_flower: dict, u: int):
+    """(image, stem_base_x, stem_base_y) scaled for pixel size u."""
+    special = _surprise(g_flower)
+    if special is not None:
+        k = 2 if u > 1 else 1            # these are drawn larger than petal flowers
+        bx, by = bloom_art.BASE
+        return special.resize((special.width * k, special.height * k), Image.NEAREST), bx * k, by * k
     types = engine.types_on(g_flower)
     img, ox, oy = flower_sprite(g_flower["seed"], g_flower["water"], types,
                                 {t: engine.level(g_flower, t) for t in types})
@@ -338,7 +362,11 @@ def render_card(g: dict, no: int) -> io.BytesIO:
     d = pen(card)
     d.text((48, 60), f"#{no} · {clean(f['name'])}", font=font(46), fill=(255, 214, 64), anchor="lm")
     left = 6 - len(f["tends"])
-    sub = engine.bloom_name(f) + (f" · {left} types from Giant" if f["tends"] and left else "")
+    if engine.is_bud(f):
+        hint = " · one more Spark type opens it" if f["tends"] else " · waiting for Sparks"
+    else:
+        hint = f" · {left} types from Giant" if f["tends"] and left else ""
+    sub = engine.bloom_name(f) + hint
     d.text((48, 118), sub, font=font(28), fill=(255, 255, 255), anchor="lm")
     img, _, _ = sprite(f, 1)
     crop = img.crop(img.getbbox())
