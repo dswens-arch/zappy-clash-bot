@@ -24,6 +24,7 @@ LAMP_BOX = (1262, 722, 1336, 788)          # the lamp stays lit at dusk
 LAYOUT_W = 2212                            # plot coordinates are in this width
 OUTPUT_W = 1280
 CROWDED = 13          # above this many flowers, draw them smaller
+TAG_Y = (1128, 1500)   # number plates sit on each bed's wooden edge, off the soil
 MAX_DROPS = 5         # only flag the longest-waiting, so it reads at a glance
 
 THEME_NAME = "Winter garden"
@@ -33,7 +34,7 @@ SUBTITLE = "Water a friend’s flower. The whole garden gets better."
 # (x, y, pixel scale) in fill order. Two long beds, ten plots each: the back bed
 # is one row, the front bed is staggered. Order spreads early flowers out.
 _BACK = [(340 + i * 166, 1062 if i % 2 else 1048, 3) for i in range(10)]
-_FRONT = [(305 + i * 178, 1468 if i % 2 else 1405, 3) for i in range(10)]
+_FRONT = [(305 + i * 178, 1452 if i % 2 else 1410, 3) for i in range(10)]
 PLOT_SPOTS = [spot for i in (4, 5, 2, 7, 0, 9, 3, 6, 1, 8)
               for spot in ((_FRONT[i], _BACK[i]) if i % 2 == 0 else (_BACK[i], _FRONT[i]))]
 
@@ -315,9 +316,9 @@ def render_garden(g: dict) -> io.BytesIO:
                         "XXWXXXXXX", "XXXWXXXXX", ".XXXXXXX.", "..XXXXX.."],
                     cx - 27, cy - 30, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
     for f, (x, y, u) in placed:                # numbers last, so no drop hides one
-        X, Y = int(x * sx), int(y * sx)
-        d.rounded_rectangle([X - 55, Y + 4, X + 55, Y + 90], 18, fill=(255, 255, 255), outline=INK, width=7)
-        d.text((X, Y + 47), str(f["no"]), font=font(76), fill=INK, anchor="mm")
+        X, top = int(x * sx), int(TAG_Y[y > 1200] * sx)
+        d.rounded_rectangle([X - 55, top, X + 55, top + 82], 18, fill=(255, 255, 255), outline=INK, width=7)
+        d.text((X, top + 41), str(f["no"]), font=font(74), fill=INK, anchor="mm")
 
     _header(d, bg.width, g)
     height = int(bg.height * OUTPUT_W / bg.width)
