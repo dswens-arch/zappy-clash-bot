@@ -250,8 +250,22 @@ class BloomCog(commands.Cog):
                 row["data"]["note_date"] = date      # saved first: never posted twice
             await self.save(row)
         channel = await self.channel_for(row)
-        await channel.send(text[:2000], allowed_mentions=QUIET)
+        message = await channel.send(text[:2000], allowed_mentions=QUIET)
+        async with self._lock:
+            fresh = await self.load(guild_id)
+            old_note = fresh["data"].get("note_id")
+            fresh["data"]["note_id"] = str(message.id)
+            await self.save(fresh)
+        await self.remove_note(channel, old_note)   # only ever one recap in the channel
         self.schedule_redraw(guild_id)          # a new day can mean new light
+
+    async def remove_note(self, channel, note_id):
+        if not note_id:
+            return
+        try:
+            await channel.get_partial_message(int(note_id)).delete()
+        except discord.HTTPException:
+            pass                                # already gone
 
     async def bloom_week(self, guild_id):
         async with self._lock:
@@ -259,11 +273,13 @@ class BloomCog(commands.Cog):
             if not row:
                 return
             row["data"]["closed"] = True
+            old_note = row["data"].pop("note_id", None)
             await self.save(row)
         g = row["data"]
         channel = await self.channel_for(row)
         message = await channel.send(content=final_post(g), file=await self.picture(g),
                                      allowed_mentions=QUIET)
+        await self.remove_note(channel, old_note)   # the final bloom replaces it
         async with self._lock:
             fresh = await self.load(guild_id)
             fresh["data"]["final_posted"] = True
@@ -304,6 +320,7 @@ class BloomCog(commands.Cog):
                 print(f"[bloom] {engine.stats_line(row['data']['history'][-1])}")
             row["data"]["note_date"] = engine.now_central().date().isoformat()
             await self.post_garden(channel, row)
+        await self.remove_note(channel, old.get("note_id"))
         if old_message:                             # retire last week's buttons
             try:
                 message = channel.get_partial_message(int(old_message))
@@ -526,8 +543,11 @@ class BloomCog(commands.Cog):
                 msg = "\n".join(engine.stats_line(w) for w in weeks) + " (this week so far)"
             elif action.value == "reset":
                 paused, history = g.get("paused", False), g.get("history", [])
+                note_id = g.get("note_id")
                 row["data"] = g = engine.new_garden(g["week"] + (1 if g["closed"] else 0))
                 g["paused"], g["history"] = paused, history
+                if note_id:
+                    g["note_id"] = note_id           # so the next recap still replaces it
                 g["note_date"] = engine.now_central().date().isoformat()
             if action.value not in ("note", "close", "stats"):
                 await self.save(row)
