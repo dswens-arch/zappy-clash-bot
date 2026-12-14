@@ -7,7 +7,7 @@ in. One message holds the garden; its picture is redrawn after actions.
 Buttons: Plant, Water, Tend, My flower. Replies are private.
 Schedule (Central): Monday 9am a new garden, 9am Tue-Sun a morning note,
 Sunday 6pm the final bloom with a thread of keepsakes. Nothing pings anyone.
-Admin testing: /bloom test  (fill, solo, next day, note, close, pause, stats, reset)
+Admin testing: /bloom test  (fill, solo, next day, scene, note, close, pause, stats, reset)
 
 Ownership is read from Supabase: Sparks from spark_holdings, Zappies from the
 wallet cache first, so presses don't add Algorand calls for known wallets.
@@ -497,6 +497,7 @@ class BloomCog(commands.Cog):
         app_commands.Choice(name="Fill with pretend flowers", value="fill"),
         app_commands.Choice(name="Solo mode on/off (no limits, help your own)", value="solo"),
         app_commands.Choice(name="Skip to next day", value="day"),
+        app_commands.Choice(name="Switch to the other scene", value="scene"),
         app_commands.Choice(name="Post the morning note now", value="note"),
         app_commands.Choice(name="Close the week (final bloom and keepsakes)", value="close"),
         app_commands.Choice(name="Pause or resume the automatic schedule", value="pause"),
@@ -518,6 +519,11 @@ class BloomCog(commands.Cog):
             elif action.value == "day":
                 g["day_offset"] += 1
                 msg = f"Now on day {engine.day_index(g) + 1} of 7."
+            elif action.value == "scene":
+                names = engine.ROTATION
+                now = g.get("theme", "winter")
+                g["theme"] = names[(names.index(now) + 1) % len(names)] if now in names else names[0]
+                msg = f"Now showing the {render.theme_of(g)['name'].lower()}."
             elif action.value == "pause":
                 g["paused"] = not g.get("paused")
                 msg = "The schedule is paused." if g["paused"] else "The schedule is running."
