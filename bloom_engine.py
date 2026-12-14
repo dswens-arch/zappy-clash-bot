@@ -21,7 +21,7 @@ MILESTONES = [(1 / 3, "grass", "Grass"), (1 / 2, "butterflies", "Butterflies"),
 
 
 # The scene for each week, in turn. Add a name here after adding it to bloom_render.THEMES.
-ROTATION = ["desert", "winter"]
+ROTATION = ["winter", "desert"]
 
 
 def now_central() -> datetime:
