@@ -4,7 +4,8 @@ is generated from the flower's saved data, so the same data always draws the
 same picture.
 
 To add a theme: drop images/bloom/<theme>.png in with the beds in the same
-places, and set THEME. Header words live in TITLE / SUBTITLE.
+places, and add it to THEMES (and to ROTATION in bloom_engine). Header words live in
+TITLE / SUBTITLE.
 """
 
 import io
@@ -19,16 +20,32 @@ import bloom_art
 import bloom_engine as engine
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-THEME = "winter"
-LANTERN = (1298, 750)                      # glow centre, in layout units
-LAMP_BOX = (1262, 722, 1336, 788)          # the lamp stays lit at dusk
 LAYOUT_W = 2212                            # plot coordinates are in this width
 OUTPUT_W = 1280
 CROWDED = 13          # above this many flowers, draw them smaller
-TAG_Y = (1128, 1500)   # number plates sit on each bed's wooden edge, off the soil
 MAX_DROPS = 5         # only flag the longest-waiting, so it reads at a glance
 
-THEME_NAME = "Winter garden"
+
+# One entry per scene. Positions are in layout units (see LAYOUT_W).
+#   lantern / lamp_box: glow centre, and the box that stays lit at dusk
+#   visitor: top-left of the rare visitor    tag_y: number plates on each bed's rim
+#   grass: tuft colour    fox: the visitor's colours
+THEMES = {
+    "winter": {"name": "Winter garden", "file": "winter", "lantern": (1298, 750),
+               "lamp_box": (1262, 722, 1336, 788), "visitor": (950, 668), "tag_y": (1128, 1500),
+               "grass": (110, 214, 130),
+               "fox": {"W": (246, 250, 255), "P": (255, 170, 196), "K": (36, 30, 52)}},
+    "desert": {"name": "Desert garden", "file": "desert", "lantern": (1298, 750),
+               "lamp_box": (1262, 722, 1336, 788), "visitor": (972, 706), "tag_y": (1124, 1488),
+               "grass": (96, 168, 72),
+               "fox": {"W": (238, 168, 96), "P": (255, 206, 196), "K": (52, 34, 40)}},
+}
+
+
+def theme_of(g: dict) -> dict:
+    """The scene for this garden. Gardens saved before scenes existed are winter."""
+    return THEMES.get(g.get("theme"), THEMES["winter"])
+
 TITLE = "GROW IT TOGETHER"
 SUBTITLE = "Water a friend’s flower. The whole garden gets better."
 
@@ -235,10 +252,11 @@ def light_for(g: dict) -> str:
 LIGHTS = {"day": (None, 0), "golden": ((255, 218, 184), 0.55), "dusk": ((84, 100, 168), 1)}
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=12)
 def _background(theme: str, light: str):
     """The background in that light, with the lantern glow after daytime. Cached."""
-    im = Image.open(os.path.join(ROOT, "images", "bloom", f"{theme}.png")).convert("RGB")
+    t = THEMES[theme]
+    im = Image.open(os.path.join(ROOT, "images", "bloom", f"{t['file']}.png")).convert("RGB")
     tint, strength = LIGHTS[light]
     if tint is None:
         return im.convert("RGBA")
@@ -251,13 +269,13 @@ def _background(theme: str, light: str):
         scene = Image.composite(Image.new("RGB", im.size, (255, 166, 128)), scene, sky)
     glow = Image.new("L", im.size, 0)
     d = ImageDraw.Draw(glow)
-    cx, cy = int(LANTERN[0] * sx), int(LANTERN[1] * sx)
+    cx, cy = int(t["lantern"][0] * sx), int(t["lantern"][1] * sx)
     for radius, v in [(330, 30), (230, 60), (150, 100), (80, 160)]:
         d.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=int(v * strength))
     glow = glow.filter(ImageFilter.GaussianBlur(60))
     warm = ImageChops.screen(scene, Image.new("RGB", im.size, (190, 120, 40)))
     scene = Image.composite(warm, scene, glow)
-    box = tuple(int(v * sx) for v in LAMP_BOX)
+    box = tuple(int(v * sx) for v in t["lamp_box"])
     scene.paste(im.crop(box), box[:2])
     return scene.convert("RGBA")
 
@@ -269,13 +287,13 @@ def _pixels(d, rows, x, y, s, colors):
                 d.rectangle([x + i * s, y + j * s, x + (i + 1) * s - 1, y + (j + 1) * s - 1], fill=colors[ch])
 
 
-def _grass(d, sx, week):
+def _grass(d, sx, week, colour):
     r = random.Random(900 + week)
     for x0, x1, y0, y1 in [(0, 2212, 975, 1005), (0, 130, 1150, 1600), (2090, 2212, 1150, 1600),
                            (150, 2060, 1215, 1250), (150, 2060, 1605, 1650)]:
         for _ in range(max(6, (x1 - x0) // 45)):
             x, y = int(r.randint(x0, x1) * sx), int(r.randint(y0, y1) * sx)
-            _pixels(d, ["G...G", "G.G.G", ".GGG."], x, y, 7, {"G": (110, 214, 130)})
+            _pixels(d, ["G...G", "G.G.G", ".GGG."], x, y, 7, {"G": colour})
 
 
 def _butterflies(d, sx, week):
@@ -286,12 +304,11 @@ def _butterflies(d, sx, week):
                 int(x * sx), int(y * sx), 8, {"X": c, "K": (40, 30, 50)})
 
 
-def _fox(d, sx):
+def _fox(d, sx, t):
     rows = [".W.....W......", ".WW...WW......", ".WPWWWPW......", ".WWWWWWW......",
             ".WKWWWKW......", ".WWWKWWW...WW.", "..WWWWW...WWWW", "..WWWWWW..WWWW",
             ".WWWWWWWW.WWW.", ".WWWWWWWWWWW..", ".WW.WW.WWW...."]
-    _pixels(d, rows, int(950 * sx), int(668 * sx), 11,
-            {"W": (246, 250, 255), "P": (255, 170, 196), "K": (36, 30, 52)})
+    _pixels(d, rows, int(t["visitor"][0] * sx), int(t["visitor"][1] * sx), 11, t["fox"])
 
 
 def _header(d, width, g):
@@ -330,14 +347,15 @@ def _jpeg(img) -> io.BytesIO:
 
 
 def render_garden(g: dict) -> io.BytesIO:
-    bg = _background(THEME, light_for(g)).copy()
+    theme = theme_of(g)
+    bg = _background(g.get("theme") if g.get("theme") in THEMES else "winter", light_for(g)).copy()
     sx = bg.width / LAYOUT_W
     d = pen(bg)
     unlocked = {m["key"] for m in engine.progress(g)["marks"] if m["unlocked"]}
     if "grass" in unlocked:
-        _grass(d, sx, g["week"])
+        _grass(d, sx, g["week"], theme["grass"])
     if "visitor" in unlocked:
-        _fox(d, sx)
+        _fox(d, sx, theme)
 
     placed = [(f, PLOT_SPOTS[f["no"] - 1]) for f in g["flowers"]]
     if len(placed) > CROWDED:                             # back row shrinks so 20 still reads
@@ -360,7 +378,7 @@ def render_garden(g: dict) -> io.BytesIO:
                         "XXWXXXXXX", "XXXWXXXXX", ".XXXXXXX.", "..XXXXX.."],
                     cx - 27, cy - 30, 6, {"X": (84, 200, 255), "W": (255, 255, 255)})
     for f, (x, y, u) in placed:                # numbers last, so no drop hides one
-        X, top = int(x * sx), int(TAG_Y[y > 1200] * sx)
+        X, top = int(x * sx), int(theme["tag_y"][y > 1200] * sx)
         d.rounded_rectangle([X - 55, top, X + 55, top + 82], 18, fill=(255, 255, 255), outline=INK, width=7)
         d.text((X, top + 41), str(f["no"]), font=font(74), fill=INK, anchor="mm")
 
@@ -414,7 +432,7 @@ def render_keepsake(g: dict, no: int) -> io.BytesIO:
     shown = people[:12]
     height = 820 + max(1, math.ceil(len(shown) / 2)) * 86 + (40 if len(people) > 12 else 0)
     card = Image.new("RGB", (800, height), (22, 20, 46))
-    scene = _background(THEME, "dusk").crop((640, 600, 1920, 1655)).resize((752, 620), Image.LANCZOS)
+    scene = _background(g.get("theme") if g.get("theme") in THEMES else "winter", "dusk").crop((640, 600, 1920, 1655)).resize((752, 620), Image.LANCZOS)
     card.paste(scene.convert("RGB"), (24, 24))
     img, _, _ = sprite(f, 1)
     crop = img.crop(img.getbbox())
@@ -430,7 +448,7 @@ def render_keepsake(g: dict, no: int) -> io.BytesIO:
             face = font(size)
         d.text((x, y), s, font=face, fill=fill, anchor="mm", stroke_width=4, stroke_fill=INK)
 
-    text(400, 70, f"WEEK {g['week']} · {THEME_NAME.upper()}", 30, (255, 255, 255))
+    text(400, 70, f"WEEK {g['week']} · {theme_of(g)["name"].upper()}", 30, (255, 255, 255))
     text(400, 694, f"{clean(f['name'])}'s flower", 46, (255, 214, 64))
     text(400, 744, engine.bloom_name(f), 30, (255, 255, 255))
     text(400, 800, "Grown by" if people else "Resting until spring", 26, (150, 210, 255))

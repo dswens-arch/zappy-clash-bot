@@ -20,6 +20,10 @@ MILESTONES = [(1 / 3, "grass", "Grass"), (1 / 2, "butterflies", "Butterflies"),
               (3 / 4, "visitor", "Rare visitor")]
 
 
+# The scene for each week, in turn. Add a name here after adding it to bloom_render.THEMES.
+ROTATION = ["winter", "desert"]
+
+
 def now_central() -> datetime:
     return datetime.now(timezone.utc).astimezone(CENTRAL)
 
@@ -30,7 +34,8 @@ def new_garden(week: int = 1) -> dict:
     return {"week": week, "start": monday.isoformat(), "day_offset": 0, "flowers": [],
             "waters": {}, "sparks_used": [], "solo": False, "closed": False,
             "log": [], "names": {}, "featured": [], "note_date": None,
-            "final_posted": False, "paused": False, "history": []}
+            "final_posted": False, "paused": False, "history": [],
+            "theme": ROTATION[(week - 1) % len(ROTATION)]}
 
 
 def day_index(g: dict) -> int:
