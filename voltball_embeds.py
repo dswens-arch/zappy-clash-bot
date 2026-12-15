@@ -33,7 +33,8 @@ def _record_str(team_id, standings_lookup: dict) -> str:
     return f" ({row['wins']}-{row['losses']})"
 
 
-def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playoff: bool, link: str) -> discord.Embed:
+def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playoff: bool, link: str,
+                          condition: dict | None = None) -> discord.Embed:
     """
     Posted once this match's broadcast slot actually arrives (see the
     `post_ready_kickoffs` loop in voltball_cog.py) -- matches are
@@ -50,7 +51,9 @@ def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playof
         title=f"{title_prefix}: {team_a_name} vs {team_b_name}",
         description=(
             f"**{team_a_name}** vs **{team_b_name}** kicks off in 5 minutes.\n\n"
-            f"[▶ Watch Live]({link})"
+            + (f"{condition['emoji']} Playing in **{condition['name']}**.\n\n"
+               if condition and condition.get("effects") else "")
+            + f"[▶ Watch Live]({link})"
         ),
         color=discord.Color.gold() if is_playoff else discord.Color.blue(),
     )
@@ -196,7 +199,8 @@ def build_lineups_embed(season: dict, week: int, week_lineups: list[dict]) -> di
 
 def build_matchup_preview_embed(season: dict, week: int, pairings: list[dict],
                                   team_lookup: dict, match_time_lookup: dict | None = None,
-                                  standings_lookup: dict | None = None, round_label: str | None = None) -> discord.Embed:
+                                  standings_lookup: dict | None = None, round_label: str | None = None,
+                                  condition: dict | None = None) -> discord.Embed:
     """
     "This Week's Matchups" — posted automatically once the weekly
     deadline passes and lineups lock, BEFORE match results are resolved.
@@ -243,6 +247,11 @@ def build_matchup_preview_embed(season: dict, week: int, pairings: list[dict],
         lines.append(f"**{team_a['team_name']}**{record_a}  vs  **{team_b['team_name']}**{record_b}{time_suffix}")
 
     embed.add_field(name="Matchups", value="\n\n".join(lines), inline=False)
+    # condition: this week's match-day condition (voltball_conditions),
+    # shown so coaches can pick a formation/Tempo that suits it.
+    if condition:
+        from voltball_conditions import condition_line
+        embed.add_field(name="Match-Day Condition", value=condition_line(condition), inline=False)
     return embed
 
 
