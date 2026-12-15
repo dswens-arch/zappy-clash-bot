@@ -218,6 +218,10 @@ async def get_locked_lineup_team(lineup_row: dict, hero_type: str, wallet_addres
     match (asset_id is authoritative, the stored "name" is only for
     display elsewhere, e.g. /voltball_lineups).
 
+    If a locked Zappy is no longer in the wallet (sold since lock), its
+    spot goes to a random fill-in at the same position and the team
+    takes the no-lineup penalty -- no forfeit, and no endless retry.
+
     KNOWN EDGE CASE, not handled: injury eligibility is only checked at
     submission time (see validate_lineup). If a coach submits a future
     week's lineup before an earlier week resolves, and one of their
@@ -236,24 +240,40 @@ async def get_locked_lineup_team(lineup_row: dict, hero_type: str, wallet_addres
 
     roster = []
     position_map = {}
+    missing_positions = []  # one entry per locked Zappy the coach no longer holds
     for pos, entries in assignments.items():
         for entry in entries:
             aid = entry["asset_id"] if isinstance(entry, dict) else entry  # supports old bare-id rows too
             z = held_by_id.get(aid)
             if z is None:
-                raise LineupValidationError(
-                    f"Zappy {aid} from a locked lineup could not be found for scoring — "
-                    f"it may have been sold since lineup lock."
-                )
+                # Sold (or moved) since lineup lock. This used to raise,
+                # which left the pairing unresolved and retrying every
+                # 20s forever -- the game never played. Now the empty
+                # spot gets a random fill-in at the same position and
+                # the team plays with the no-lineup penalty instead.
+                missing_positions.append(pos)
+                continue
             roster.append(ZappyPlayer(asset_id=aid, name=z["name"], VLT=z["VLT"], INS=z["INS"], SPK=z["SPK"]))
             position_map[aid] = pos
 
-    return build_team(name="", coach_hero_type=hero_type, formation=lineup_row["formation"],
-                       roster=roster, position_map=position_map, tempo=lineup_row.get("tempo", TEMPO_DEFAULT))
+    if missing_positions:
+        fill_ins = fill_in_players(len(missing_positions), exclude_ids=set(held_by_id), season_id=season_id)
+        for player, pos in zip(fill_ins, missing_positions):
+            roster.append(player)
+            position_map[player.asset_id] = pos
+        print(f"[voltball] locked lineup for {wallet_address[:8]}…: {len(missing_positions)} Zappy(s) no longer held, "
+              f"fielding random fill-ins with the no-lineup penalty.")
+
+    team = build_team(name="", coach_hero_type=hero_type, formation=lineup_row["formation"],
+                      roster=roster, position_map=position_map, tempo=lineup_row.get("tempo", TEMPO_DEFAULT))
+    if missing_positions:
+        team.auto_lineup_penalty = True
+        team.fill_in_count = len(missing_positions)
+    return team
 
 
 async def build_fallback_team(wallet_address: str, hero_type: str | None,
-                               team_id: str | None = None, week_number: int | None = None, season_id: str | None = None) -> Team | None:
+                               team_id: str | None = None, week_number: int | None = None, season_id: str | None = None) -> Team:
     """
     Auto-fields a team from CURRENT wallet holdings when a coach never
     submitted a lineup. Uses the first ROSTER_SIZE held Zappies (by
@@ -271,36 +291,88 @@ async def build_fallback_team(wallet_address: str, hero_type: str | None,
     season's allocated values instead of permanent trait-derived ones,
     same as validate_lineup/get_locked_lineup_team.
 
-    Returns None if the wallet doesn't hold at least ROSTER_SIZE
-    non-injured Zappies right now — that's a genuine forfeit case
-    (can't field even a weak team), which callers should handle
-    separately from the penalty case.
+    Never returns None any more (no forfeits): if the wallet holds
+    fewer than ROSTER_SIZE non-injured Zappies right now, the empty
+    spots get random fill-ins from the collection (see
+    fill_in_players). The team already carries the no-lineup penalty,
+    so fill-ins don't stack a second one.
     """
-    held = await get_wallet_zappies(wallet_address, season_id=season_id)
+    all_held = await get_wallet_zappies(wallet_address, season_id=season_id)
+    held = all_held
     if team_id is not None and week_number is not None:
         injured_ids = get_injured_asset_ids(team_id, week_number)
         held = [z for z in held if z["asset_id"] not in injured_ids]
-    if len(held) < ROSTER_SIZE:
-        return None
 
-    fallback_seven = held[:ROSTER_SIZE]
+    roster = [
+        ZappyPlayer(asset_id=z["asset_id"], name=z["name"], VLT=z["VLT"], INS=z["INS"], SPK=z["SPK"])
+        for z in held[:ROSTER_SIZE]
+    ]
+    fill_in_count = ROSTER_SIZE - len(roster)
+    if fill_in_count:
+        roster += fill_in_players(fill_in_count, exclude_ids={z["asset_id"] for z in all_held}, season_id=season_id)
+        print(f"[voltball] fallback team for {wallet_address[:8]}…: only {ROSTER_SIZE - fill_in_count} playable Zappies held, "
+              f"adding {fill_in_count} random fill-in(s).")
+
     position_map = {}
     counts = FORMATIONS[NO_LINEUP_DEFAULT_FORMATION]
     idx = 0
     for pos, n in counts.items():
         for _ in range(n):
-            position_map[fallback_seven[idx]["asset_id"]] = pos
+            position_map[roster[idx].asset_id] = pos
             idx += 1
-
-    roster = [
-        ZappyPlayer(asset_id=z["asset_id"], name=z["name"], VLT=z["VLT"], INS=z["INS"], SPK=z["SPK"])
-        for z in fallback_seven
-    ]
 
     team = build_team(name="", coach_hero_type=hero_type, formation=NO_LINEUP_DEFAULT_FORMATION,
                        roster=roster, position_map=position_map)
     team.auto_lineup_penalty = True
+    team.fill_in_count = fill_in_count
     return team
+
+
+def _collection_players(asset_ids: list[int], season_id: str | None = None, is_fill_in: bool = False) -> list[ZappyPlayer]:
+    """
+    ZappyPlayers for arbitrary collection asset_ids, no wallet needed.
+    Uses this season's allocated stats when season_id is given, else
+    permanent trait-derived stats. Shared by CPU teams and fill-ins.
+    """
+    from zappy_collection import ZAPPY_COLLECTION
+    from stats_engine import calculate_stats
+
+    season_stats = {}
+    if season_id:
+        from voltball_db import get_season_zappy_stats
+        season_stats = get_season_zappy_stats(season_id, asset_ids=list(asset_ids))
+
+    players = []
+    for aid in asset_ids:
+        entry = ZAPPY_COLLECTION[aid]
+        allocated = season_stats.get(aid)
+        if allocated:
+            stats = allocated
+        else:
+            traits = {k: entry[k] for k in ["background", "body", "earring", "eyes", "eyewear", "head", "mouth", "skin"]}
+            stats = calculate_stats(traits)
+        players.append(ZappyPlayer(asset_id=aid, name=entry["name"], VLT=stats["VLT"], INS=stats["INS"],
+                                   SPK=stats["SPK"], is_fill_in=is_fill_in))
+    return players
+
+
+def fill_in_players(count: int, exclude_ids: set | None = None, season_id: str | None = None) -> list[ZappyPlayer]:
+    """
+    Random stand-ins for a coach who can't field ROSTER_SIZE of their
+    own Zappies (Dan's season 2 rule: no forfeits -- empty spots get
+    random fill-ins and the team plays with the 18% no-lineup penalty).
+    Drawn from the whole collection, skipping anything in exclude_ids
+    (the coach's own holdings), and marked is_fill_in so they never
+    pick up an injury and show as fill-ins in the match lineup.
+    """
+    import random
+    from zappy_collection import ZAPPY_COLLECTION
+
+    if count <= 0:
+        return []
+    exclude_ids = exclude_ids or set()
+    pool = [aid for aid in ZAPPY_COLLECTION.keys() if aid not in exclude_ids]
+    return _collection_players(random.sample(pool, count), season_id=season_id, is_fill_in=True)
 
 
 def build_cpu_team(hero_type: str | None = None, formation: str | None = None, tempo: float | None = None, season_id: str | None = None) -> Team:
@@ -332,7 +404,6 @@ def build_cpu_team(hero_type: str | None = None, formation: str | None = None, t
     """
     import random
     from zappy_collection import ZAPPY_COLLECTION
-    from stats_engine import calculate_stats
 
     chosen_formation = formation or random.choice(list(FORMATIONS.keys()))
     if tempo is not None:
@@ -341,22 +412,7 @@ def build_cpu_team(hero_type: str | None = None, formation: str | None = None, t
         steps = int(round((TEMPO_MAX - TEMPO_MIN) / TEMPO_STEP))
         chosen_tempo = TEMPO_MIN + random.randint(0, steps) * TEMPO_STEP
     sample_ids = random.sample(list(ZAPPY_COLLECTION.keys()), ROSTER_SIZE)
-
-    season_stats = {}
-    if season_id:
-        from voltball_db import get_season_zappy_stats
-        season_stats = get_season_zappy_stats(season_id, asset_ids=sample_ids)
-
-    roster = []
-    for aid in sample_ids:
-        entry = ZAPPY_COLLECTION[aid]
-        allocated = season_stats.get(aid)
-        if allocated:
-            stats = allocated
-        else:
-            traits = {k: entry[k] for k in ["background", "body", "earring", "eyes", "eyewear", "head", "mouth", "skin"]}
-            stats = calculate_stats(traits)
-        roster.append(ZappyPlayer(asset_id=aid, name=entry["name"], VLT=stats["VLT"], INS=stats["INS"], SPK=stats["SPK"]))
+    roster = _collection_players(sample_ids, season_id=season_id)
 
     position_map = {}
     counts = FORMATIONS[chosen_formation]

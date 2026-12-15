@@ -22,13 +22,14 @@ config for which day + channel to post to — those depend on decisions
 """
 
 import asyncio
+import os
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta, timezone, time as dt_time
 from zoneinfo import ZoneInfo
 
-from voltball_engine import resolve_match, HERO_SIGNATURES
+from voltball_engine import resolve_match, HERO_SIGNATURES, ROSTER_SIZE
 from voltball_recap import build_recap
 from voltball_lineup_service import (
     get_wallet_zappies, get_locked_lineup_team, build_fallback_team, build_cpu_team, LineupValidationError,
@@ -169,10 +170,30 @@ def _lineup_snapshot(team) -> dict:
         "formation": team.formation,
         "tempo": team.tempo,
         "assignments": {
-            pos: [{"asset_id": z.asset_id, "name": z.name, "VLT": z.VLT, "INS": z.INS, "SPK": z.SPK} for z in players]
+            pos: [
+                {"asset_id": z.asset_id, "name": z.name, "VLT": z.VLT, "INS": z.INS, "SPK": z.SPK,
+                 **({"fill_in": True} if getattr(z, "is_fill_in", False) else {})}
+                for z in players
+            ]
             for pos, players in team.assignments.items()
         },
+        # How many random fill-ins played (coach held fewer than 8
+        # playable Zappies). 0 for a normal team.
+        "fill_in_count": getattr(team, "fill_in_count", 0),
     }
+
+
+# Watchdog: a real pairing still unresolved this long after its kickoff
+# time gets an admin alert (see VoltballCog.voltball_watchdog). Matches
+# normally resolve 5 minutes BEFORE kickoff, so by this point it is
+# about 10 minutes overdue.
+WATCHDOG_LATE_SECONDS = 300
+
+
+def _get_late_pairings(late_seconds: int) -> list[dict]:
+    """Real pairings (any season) whose kickoff was more than late_seconds ago and still have no result."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=late_seconds)).isoformat()
+    return get_due_pairings(cutoff)
 
 
 class VoltballCog(commands.Cog):
@@ -182,8 +203,15 @@ class VoltballCog(commands.Cog):
         self.resolve_ready_matches.start()
         self.post_ready_kickoffs.start()
         self.post_ready_recaps.start()
+        # Pairing ids the watchdog has already alerted about, so each
+        # late match pings once, not every minute. In-memory on purpose:
+        # after a restart a still-late match alerts once more, which is
+        # what you'd want anyway.
+        self._late_alerted: set[str] = set()
+        self.voltball_watchdog.start()
 
     def cog_unload(self):
+        self.voltball_watchdog.cancel()
         self.open_ready_weeks.cancel()
         self.resolve_ready_matches.cancel()
         self.post_ready_kickoffs.cancel()
@@ -194,7 +222,8 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @app_commands.command(name="voltball_season_start", description="[Admin] Lock in the schedule and start the season.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def voltball_season_start(self, interaction: discord.Interaction):
+    @app_commands.describe(allow_short_teams="Start anyway even if some teams hold fewer than 8 Zappies (they'll play with random fill-ins).")
+    async def voltball_season_start(self, interaction: discord.Interaction, allow_short_teams: bool = False):
         await interaction.response.defer(ephemeral=True)
 
         season = get_upcoming_season(str(interaction.guild_id))
@@ -212,6 +241,32 @@ class VoltballCog(commands.Cog):
         if len(teams) < 2:
             await interaction.followup.send(f"Only {len(teams)} team(s) registered — need at least 2 to build a schedule.", ephemeral=True)
             return
+
+        # Nobody plays a season without being able to field 8. The site
+        # checks this at sign-up, but holdings can change between sign-up
+        # and kickoff, so check again here before the schedule locks.
+        if not allow_short_teams:
+            short, unchecked = [], []
+            for t in teams:
+                if t.get("is_cpu"):
+                    continue
+                try:
+                    held = await get_wallet_zappies(t["wallet_address"])
+                except LineupValidationError:
+                    unchecked.append(t["team_name"])
+                    continue
+                if len(held) < ROSTER_SIZE:
+                    short.append(f"**{t['team_name']}** holds {len(held)}")
+            if short or unchecked:
+                lines = []
+                if short:
+                    lines.append(f"These teams hold fewer than {ROSTER_SIZE} Zappies: " + ", ".join(short) + ".")
+                if unchecked:
+                    lines.append("Couldn't check holdings for: " + ", ".join(f"**{n}**" for n in unchecked) + " (wallet lookup failed — try again in a minute).")
+                lines.append("The schedule was NOT locked. Ask those coaches to top up (or remove their teams), then run this again — "
+                             "or rerun with `allow_short_teams: True` to start anyway with random fill-ins in their empty spots.")
+                await interaction.followup.send("\n".join(lines), ephemeral=True)
+                return
 
         team_ids = [t["id"] for t in teams]
         rows = save_schedule(season["id"], team_ids, season["week_count"])
@@ -380,12 +435,15 @@ class VoltballCog(commands.Cog):
         await interaction.followup.send(f"📅 Week {week} opened — game times assigned.{note}", ephemeral=True)
 
     # ─────────────────────────────────────────────
-    # /voltball_resolve_week (admin) — manual override, bypasses BOTH
-    # the open-day gate and each pairing's own scheduled_kickoff_at.
-    # Opens the week first if it isn't already (so posting still
-    # staggers sensibly), then force-resolves every pairing that hasn't
-    # resolved yet, right now. Same role as before: a test season plays
-    # out exactly like a real one would, on demand.
+    # /voltball_resolve_week (admin) — manual override, bypasses each
+    # pairing's own scheduled_kickoff_at and force-resolves every
+    # pairing that hasn't resolved yet, right now.
+    #
+    # It no longer opens the week itself. Opening assigns kickoff times
+    # and pings @everyone, and doing that as a side effect of a
+    # "resolve" command could open (and announce) a week nobody meant
+    # to open. If the week isn't open, it refuses and points at
+    # /voltball_open_week instead.
     # ─────────────────────────────────────────────
     @app_commands.command(name="voltball_resolve_week", description="[Admin] Force-resolve every remaining match this week right now (testing/catch-up).")
     @app_commands.checks.has_permissions(administrator=True)
@@ -401,13 +459,25 @@ class VoltballCog(commands.Cog):
         config = get_guild_config(str(interaction.guild_id))
 
         if not week_is_open(season["id"], week_before):
-            await self._open_season_week(season, config)
+            await interaction.followup.send(
+                f"Week {week_before} isn't open yet, so nothing was resolved. "
+                f"Open it first with `/voltball_open_week` (that assigns game times and posts the matchups), then run this again.",
+                ephemeral=True,
+            )
+            return
 
         pairings = [p for p in get_week_pairings(season["id"], week_before) if not p.get("resolved_at")]
         resolved_count = 0
+        failed = 0
         for pairing in pairings:
-            await self._resolve_one_pairing(pairing)
-            resolved_count += 1
+            try:
+                await self._resolve_one_pairing(pairing)
+                resolved_count += 1
+            except Exception as e:
+                failed += 1
+                print(f"[voltball] /voltball_resolve_week: pairing {pairing.get('id')} failed: {e!r}")
+        if failed:
+            await interaction.followup.send(f"⚠️ Week {week_before}: {failed} match(es) failed to resolve — check the bot logs. They'll keep retrying automatically.", ephemeral=True)
 
         note = "" if config["announcement_channel_id"] else " (no announcement channel configured — results saved but nothing posted; set one with `/voltball_config` if you want to see it play out)"
         await interaction.followup.send(f"✅ Week {week_before}: {resolved_count} match(es) force-resolved.{note}", ephemeral=True)
@@ -703,18 +773,28 @@ class VoltballCog(commands.Cog):
     @tasks.loop(time=dt_time(hour=9, minute=0, tzinfo=LEAGUE_TIMEZONE))
     async def open_ready_weeks(self):
         """Runs daily at 9am Chicago; only actually opens a week on each guild's configured open day (the day before resolution_weekday)."""
+        # Every step is wrapped: an unhandled exception inside a
+        # tasks.loop stops that loop for good, silently -- one bad
+        # Supabase response used to be enough to stop weeks opening.
         now_local = datetime.now(timezone.utc).astimezone(LEAGUE_TIMEZONE)
-        db = get_supabase()
-        seasons = db.table("voltball_seasons").select("*").in_("status", ["active", "playoffs"]).execute().data or []
+        try:
+            db = get_supabase()
+            seasons = db.table("voltball_seasons").select("*").in_("status", ["active", "playoffs"]).execute().data or []
+        except Exception as e:
+            print(f"[voltball] open_ready_weeks: season lookup failed: {e!r}")
+            return
 
         for season in seasons:
-            config = get_guild_config(season["guild_id"])
-            open_weekday = (config["resolution_weekday"] - 1) % 7
-            if now_local.weekday() != open_weekday:
-                continue
-            if week_is_open(season["id"], season["current_week"]):
-                continue
-            await self._open_season_week(season, config)
+            try:
+                config = get_guild_config(season["guild_id"])
+                open_weekday = (config["resolution_weekday"] - 1) % 7
+                if now_local.weekday() != open_weekday:
+                    continue
+                if week_is_open(season["id"], season["current_week"]):
+                    continue
+                await self._open_season_week(season, config)
+            except Exception as e:
+                print(f"[voltball] open_ready_weeks: failed for season {season.get('id')}: {e!r}")
 
     @open_ready_weeks.before_loop
     async def before_open_ready_weeks(self):
@@ -845,10 +925,21 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @tasks.loop(seconds=20)
     async def resolve_ready_matches(self):
-        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=PLAYBACK_KICKOFF_DELAY_SECONDS)).isoformat()
-        due = await asyncio.to_thread(get_due_pairings, cutoff)
+        # Wrapped so a failed poll or one bad pairing can't stop the
+        # loop (see open_ready_weeks). Anything that fails here stays
+        # unresolved and is retried on the next 20s poll; the watchdog
+        # alerts if it's still stuck after kickoff.
+        try:
+            cutoff = (datetime.now(timezone.utc) + timedelta(seconds=PLAYBACK_KICKOFF_DELAY_SECONDS)).isoformat()
+            due = await asyncio.to_thread(get_due_pairings, cutoff)
+        except Exception as e:
+            print(f"[voltball] resolve_ready_matches: poll failed, retrying in 20s: {e!r}")
+            return
         for pairing in due:
-            await self._resolve_one_pairing(pairing)
+            try:
+                await self._resolve_one_pairing(pairing)
+            except Exception as e:
+                print(f"[voltball] resolve_ready_matches: pairing {pairing.get('id')} failed, will retry: {e!r}")
 
     @resolve_ready_matches.before_loop
     async def before_resolve_ready_matches(self):
@@ -865,9 +956,14 @@ class VoltballCog(commands.Cog):
         freshly-computed slot, so the "kicks off in 5 minutes" promise
         made days earlier stays true.
 
-        On a LineupValidationError (a locked-in Zappy no longer held --
-        see get_locked_lineup_team's docstring), this pairing is left
-        unresolved and will simply be retried on the next 20s poll.
+        A sold locked-in Zappy or a coach holding fewer than 8 no longer
+        stops anything: the empty spots get random fill-ins (see
+        voltball_lineup_service.fill_in_players), so the forfeit
+        branches below should never run -- they stay as a safety net.
+
+        On a LineupValidationError (now only a failed wallet lookup),
+        this pairing is left unresolved and retried on the next 20s
+        poll; the watchdog alerts if it's still stuck after kickoff.
         That's intentional, not a bug: this should be vanishingly rare,
         and silently giving up would need a human to notice and rerun
         it manually anyway -- retrying costs nothing and self-heals if
@@ -1129,7 +1225,10 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @tasks.loop(seconds=20)
     async def post_ready_kickoffs(self):
-        await self._post_ready_kickoffs_once()
+        try:
+            await self._post_ready_kickoffs_once()
+        except Exception as e:
+            print(f"[voltball] post_ready_kickoffs: failed, retrying in 20s: {e!r}")
 
     async def _post_ready_kickoffs_once(self) -> int:
         """Posts every currently-due kickoff. Returns how many it processed, so /voltball_post_pending can report a real count instead of a blind 'done'."""
@@ -1217,7 +1316,10 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @tasks.loop(seconds=20)
     async def post_ready_recaps(self):
-        await self._post_ready_recaps_once()
+        try:
+            await self._post_ready_recaps_once()
+        except Exception as e:
+            print(f"[voltball] post_ready_recaps: failed, retrying in 20s: {e!r}")
 
     async def _post_ready_recaps_once(self) -> int:
         """Posts every currently-due recap (and standings/champion once a week fully wraps). Returns how many recaps it processed."""
@@ -1405,6 +1507,172 @@ class VoltballCog(commands.Cog):
     @post_ready_recaps.before_loop
     async def before_post_ready_recaps(self):
         await self.bot.wait_until_ready()
+
+    # ─────────────────────────────────────────────
+    # Watchdog. Two jobs, once a minute:
+    #   1. Any of the four loops above that has stopped gets started
+    #      again (a stopped tasks.loop never comes back by itself).
+    #   2. Any real pairing whose kickoff time is more than
+    #      WATCHDOG_LATE_SECONDS in the past and still has no result
+    #      gets one alert DM -- to ADMIN_NOTIFY_USER_ID if that env var
+    #      is set (same one bot.py uses), otherwise to the server owner.
+    # Everything here is wrapped: the watchdog must never be the thing
+    # that dies.
+    # ─────────────────────────────────────────────
+    def _main_loops(self) -> dict:
+        return {
+            "open_ready_weeks": self.open_ready_weeks,
+            "resolve_ready_matches": self.resolve_ready_matches,
+            "post_ready_kickoffs": self.post_ready_kickoffs,
+            "post_ready_recaps": self.post_ready_recaps,
+        }
+
+    @tasks.loop(seconds=60)
+    async def voltball_watchdog(self):
+        restarted = []
+        for name, loop in self._main_loops().items():
+            try:
+                if not loop.is_running():
+                    loop.start()
+                    restarted.append(name)
+            except Exception as e:
+                print(f"[voltball] watchdog: couldn't restart {name}: {e!r}")
+        if restarted:
+            print(f"[voltball] watchdog: restarted stopped loop(s): {', '.join(restarted)}")
+            await self._send_admin_alert(None, f"⚠️ VoltBall: the bot's {', '.join(restarted)} job had stopped. I restarted it — check the logs for why.")
+
+        try:
+            late = await asyncio.to_thread(_get_late_pairings, WATCHDOG_LATE_SECONDS)
+        except Exception as e:
+            print(f"[voltball] watchdog: late-match check failed: {e!r}")
+            return
+
+        for pairing in late:
+            if pairing["id"] in self._late_alerted:
+                continue
+            self._late_alerted.add(pairing["id"])
+            try:
+                team_a = get_team_by_id(pairing["team_a_id"]) or {}
+                team_b = get_team_by_id(pairing["team_b_id"]) or {}
+                season = get_supabase().table("voltball_seasons").select("guild_id").eq("id", pairing["season_id"]).execute().data
+                guild_id = season[0]["guild_id"] if season else None
+                label = "Playoffs" if pairing.get("is_playoff") else f"Week {pairing['week_number']}"
+                msg = (
+                    f"⚠️ VoltBall: **{team_a.get('team_name', '?')} vs {team_b.get('team_name', '?')}** ({label}) was due to kick off at "
+                    f"{_fmt_kickoff_time(pairing['scheduled_kickoff_at'])} and still has no result. The bot keeps retrying it every 20 seconds. "
+                    f"Check the logs, or move it with `/voltball_shift_kickoff`."
+                )
+                print(f"[voltball] watchdog: pairing {pairing['id']} is late with no result.")
+                await self._send_admin_alert(guild_id, msg)
+            except Exception as e:
+                print(f"[voltball] watchdog: alert for pairing {pairing.get('id')} failed: {e!r}")
+
+    @voltball_watchdog.before_loop
+    async def before_voltball_watchdog(self):
+        await self.bot.wait_until_ready()
+
+    async def _send_admin_alert(self, guild_id: str | None, message: str):
+        """DMs the admin. Never raises -- a failed alert is logged, not fatal."""
+        try:
+            user_id = os.environ.get("ADMIN_NOTIFY_USER_ID")
+            if not user_id and guild_id:
+                guild = self.bot.get_guild(int(guild_id))
+                user_id = guild.owner_id if guild else None
+            if not user_id:
+                print(f"[voltball] admin alert (no one to DM — set ADMIN_NOTIFY_USER_ID): {message}")
+                return
+            user = self.bot.get_user(int(user_id)) or await self.bot.fetch_user(int(user_id))
+            await user.send(message)
+        except Exception as e:
+            print(f"[voltball] admin alert failed to send ({e!r}): {message}")
+
+    # ─────────────────────────────────────────────
+    # /voltball_health (admin) — what the watchdog sees, on demand.
+    # ─────────────────────────────────────────────
+    @app_commands.command(name="voltball_health", description="[Admin] Check the bot's VoltBall jobs and any late matches.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def voltball_health(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        lines = []
+        for name, loop in {**self._main_loops(), "voltball_watchdog": self.voltball_watchdog}.items():
+            lines.append(f"{'✅' if loop.is_running() else '❌'} `{name}`")
+        try:
+            late = await asyncio.to_thread(_get_late_pairings, WATCHDOG_LATE_SECONDS)
+            lines.append(f"Late matches with no result: **{len(late)}**")
+            for p in late[:10]:
+                a = (get_team_by_id(p["team_a_id"]) or {}).get("team_name", "?")
+                b = (get_team_by_id(p["team_b_id"]) or {}).get("team_name", "?")
+                lines.append(f"• {a} vs {b}, due {_fmt_kickoff_time(p['scheduled_kickoff_at'])}")
+        except Exception as e:
+            lines.append(f"Couldn't check late matches: {e!r}")
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
+
+    # ─────────────────────────────────────────────
+    # /voltball_shift_kickoff (admin) — moves this week's remaining
+    # (not yet resolved) kickoffs, or just one team's match, to a new
+    # time. The first affected match kicks off minutes_from_now from
+    # now; any others keep their spacing relative to it. Lineups lock
+    # PLAYBACK_KICKOFF_DELAY_SECONDS before the new times, same as
+    # always (submit-lineup reads the same column). Does not post to
+    # the channel -- the reply lists the new times so you can tell
+    # coaches.
+    # ─────────────────────────────────────────────
+    @app_commands.command(name="voltball_shift_kickoff", description="[Admin] Move this week's remaining kickoffs, or one team's match, to a new time.")
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(
+        minutes_from_now="When the first moved match should kick off, in minutes from now (at least 6).",
+        team_name="Only move the match this team plays (leave empty to move every remaining match this week).",
+    )
+    async def voltball_shift_kickoff(self, interaction: discord.Interaction,
+                                     minutes_from_now: app_commands.Range[int, 6, 10080], team_name: str = None):
+        await interaction.response.defer(ephemeral=True)
+
+        season = get_active_or_playoff_season(str(interaction.guild_id))
+        if not season:
+            await interaction.followup.send("No active or playoff season.", ephemeral=True)
+            return
+        week = season["current_week"]
+        if not week_is_open(season["id"], week):
+            await interaction.followup.send(f"Week {week} isn't open yet, so it has no game times to move. `/voltball_open_week` assigns them.", ephemeral=True)
+            return
+
+        teams = get_teams_for_season(season["id"])
+        team_lookup = {t["id"]: t for t in teams}
+        pairings = [p for p in get_week_pairings(season["id"], week)
+                    if p.get("team_b_id") and p.get("scheduled_kickoff_at") and not p.get("resolved_at")]
+
+        if team_name:
+            wanted = [t["id"] for t in teams if t["team_name"].casefold() == team_name.strip().casefold()]
+            if not wanted:
+                names = ", ".join(sorted(t["team_name"] for t in teams))
+                await interaction.followup.send(f"No team called **{team_name}** this season. Teams: {names}", ephemeral=True)
+                return
+            pairings = [p for p in pairings if p["team_a_id"] in wanted or p["team_b_id"] in wanted]
+
+        if not pairings:
+            await interaction.followup.send(f"Nothing to move — every matching Week {week} game has already been played or locked in.", ephemeral=True)
+            return
+
+        def _parse(iso):
+            return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+        earliest = min(_parse(p["scheduled_kickoff_at"]) for p in pairings)
+        delta = (datetime.now(timezone.utc) + timedelta(minutes=minutes_from_now)) - earliest
+        db = get_supabase()
+        moved = []
+        for p in sorted(pairings, key=lambda p: p["scheduled_kickoff_at"]):
+            new_at = _parse(p["scheduled_kickoff_at"]) + delta
+            db.table("voltball_schedule").update({"scheduled_kickoff_at": new_at.isoformat()}).eq("id", p["id"]).execute()
+            self._late_alerted.discard(p["id"])
+            a = team_lookup.get(p["team_a_id"], {}).get("team_name", "?")
+            b = team_lookup.get(p["team_b_id"], {}).get("team_name", "?")
+            moved.append(f"• {a} vs {b}: {_fmt_kickoff_time(p['scheduled_kickoff_at'])} → **{_fmt_kickoff_time(new_at.isoformat())}**")
+
+        await interaction.followup.send(
+            f"🕒 Moved {len(moved)} Week {week} match(es):\n" + "\n".join(moved)
+            + "\nLineups lock 5 minutes before the new times. Nothing was posted to the channel, so let the coaches know.",
+            ephemeral=True,
+        )
 
 
 class _SeasonWipeConfirmView(discord.ui.View):

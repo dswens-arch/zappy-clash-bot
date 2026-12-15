@@ -403,6 +403,7 @@ class ZappyPlayer:
     VLT:      int
     INS:      int
     SPK:      int
+    is_fill_in: bool = False  # random stand-in from the collection, not held by the coach (see voltball_lineup_service.fill_in_players)
 
 
 @dataclass
@@ -421,6 +422,7 @@ class Team:
     chaos_used:            bool = field(default=False, init=False)
     once_fire_quarter:     Optional[int] = field(default=None, init=False)  # Alien's Abduction: which quarter (1 or 2) it fires in this match -- rolled fresh at Q1 every match, so a reused Team object can't carry a stale value
     auto_lineup_penalty:   bool = field(default=False, init=False)  # True if this team was auto-fielded from holdings, no lineup submitted
+    fill_in_count:         int = field(default=0, init=False)       # how many random fill-ins are on the field (coach held fewer than 8 playable Zappies)
 
     def __post_init__(self):
         if self.formation not in FORMATIONS:
@@ -553,9 +555,15 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
 
     if offense_team.auto_lineup_penalty:
         quarter_voltage *= NO_LINEUP_PENALTY
-        log.append(f"  📋 {offense_team.name} never submitted a game plan this week — playing disorganized.")
+        if offense_team.fill_in_count:
+            n = offense_team.fill_in_count
+            penalty_text = (f"{offense_team.name} is short-handed — {n} random fill-in{'s' if n != 1 else ''} "
+                            f"on the field, playing disorganized.")
+        else:
+            penalty_text = f"{offense_team.name} never submitted a game plan this week — playing disorganized."
+        log.append(f"  📋 {penalty_text}")
         events.append({"quarter": quarter_num, "kind": "penalty", "icon": "📋", "team": team_key,
-                        "text": f"{offense_team.name} never submitted a game plan this week — playing disorganized.", "delta": None})
+                        "text": penalty_text, "delta": None})
 
     return {
         "voltage": quarter_voltage,
@@ -713,6 +721,8 @@ def roll_injuries(team: "Team") -> list["ZappyPlayer"]:
     injured = []
     for players in team.assignments.values():
         for z in players:
+            if z.is_fill_in:
+                continue  # fill-ins aren't the coach's Zappies -- nothing for an injury to attach to
             if random.random() < consts["INJURY_CHANCE"]:
                 injured.append(z)
     return injured
