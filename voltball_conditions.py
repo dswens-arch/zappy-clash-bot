@@ -20,7 +20,7 @@ WHY IT'S DETERMINISTIC (no DB column)
 BALANCE (simulated Dec 2026 against the real collection's stats, random
 8-Zappy rosters, Balanced 5.5 unless noted -- see the PR description)
   Clear Skies        baseline: Off v Def 35%, Off v Bal 35%, Def v Bal 50%
-  Rain-Soaked Pitch  Def v Bal 58%, Off v Def 25%
+  Rain-Soaked Field  Def v Bal 58%, Off v Def 25%
   Fast Turf          Off v Def 47%, Off v Bal 41%, Def v Bal 45%
   Floodlights        QB SPK 80 vs 50 on the same roster: 61% -> 68%
   Thunderstorm       Aggressive 9 v Standard 52% (47% normally); upsets 28% -> 30%
@@ -60,7 +60,7 @@ CONDITIONS = {
         "effects": {},
     },
     "rain": {
-        "name": "Rain-Soaked Pitch",
+        "name": "Rain-Soaked Field",
         "emoji": "🌧️",
         "summary": "Guards +5%, Surge Backs -3%.",
         "tip": "Defense-heavy lineups get the edge.",
@@ -151,7 +151,7 @@ def condition_for_week(season_id: str, week: int) -> dict:
 
 
 def condition_line(cond: dict) -> str:
-    """One-line Discord text, e.g. '🌧️ **Rain-Soaked Pitch**: Guards +5%, Surge Backs -3%. Defense-heavy lineups get the edge.'"""
+    """One-line Discord text, e.g. '🌧️ **Rain-Soaked Field**: Guards +5%, Surge Backs -3%. Defense-heavy lineups get the edge.'"""
     if cond["key"] == CLEAR:
         return f"{cond['emoji']} **{cond['name']}**: {cond['summary']}"
     return f"{cond['emoji']} **{cond['name']}**: {cond['summary']} {cond['tip']}"
