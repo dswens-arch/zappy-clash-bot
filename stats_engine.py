@@ -333,10 +333,10 @@ SKIN_VLT_BONUS = {
 # SPECIAL ASSETS — Heroes and Collab
 # ─────────────────────────────────────────────
 HERO_STATS = {
-    "Bear":       {"VLT": 95, "INS": 90, "SPK": 75, "abilities": [{"name": "Beardown",   "desc": "Doubles INS for one round. Absorbs all damage that round."}]},
-    "Crocodile":  {"VLT": 90, "INS": 75, "SPK": 80, "abilities": [{"name": "Death Roll", "desc": "Locks opponent -- they cannot benefit from SPK crits this round."}]},
+    "Bear":       {"VLT": 95, "INS": 90, "SPK": 75, "abilities": [{"name": "Beardown",   "desc": "Doubles INS for one round. Absorbs all damage that round.", "trigger_round": 1}]},
+    "Crocodile":  {"VLT": 90, "INS": 75, "SPK": 80, "abilities": [{"name": "Death Roll", "desc": "Locks opponent -- they cannot benefit from SPK crits this round.", "trigger_round": 1}]},
     "Cat":        {"VLT": 75, "INS": 80, "SPK": 95, "abilities": [{"name": "Nine Lives", "desc": "If HP hits 0, survives at 1 HP once. Only fires once per battle.", "trigger_round": "passive"}]},
-    "Rabbit":     {"VLT": 80, "INS": 70, "SPK": 90, "abilities": [{"name": "Lucky Foot", "desc": "Crit multiplier becomes 3x instead of 2x this battle."}]},
+    "Rabbit":     {"VLT": 80, "INS": 70, "SPK": 90, "abilities": [{"name": "Lucky Foot", "desc": "Crit multiplier becomes 3x instead of 2x this battle.", "trigger_round": "passive"}]},
     "Wolf":       {"VLT": 92, "INS": 85, "SPK": 70, "abilities": [{"name": "Pack Hunt",  "desc": "VLT increases by 10 each round. The longer the fight, the worse it gets for you.",  "trigger_round": "random"}]},
     "Frog":       {"VLT": 75, "INS": 68, "SPK": 94, "abilities": [{"name": "Patience",   "desc": "Round 1: turtles up, blocking the opponent's attack completely. Round 2: guaranteed crit.", "trigger_round": 1}]},
     "Eagle":      {"VLT": 82, "INS": 58, "SPK": 100, "abilities": [{"name": "Talon Strike", "desc": "50% chance at the start of round 1 to deal 80% of opponent's current HP as bonus damage, on top of Eagle's normal attack.", "trigger_round": 1}]},
