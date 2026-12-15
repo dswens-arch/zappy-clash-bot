@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 from voltball_engine import resolve_match, HERO_SIGNATURES, ROSTER_SIZE
 from voltball_recap import build_recap
+from voltball_conditions import condition_for_week, CONDITIONS, CLEAR
 from voltball_lineup_service import (
     get_wallet_zappies, get_locked_lineup_team, build_fallback_team, build_cpu_team, LineupValidationError,
 )
@@ -886,7 +887,8 @@ class VoltballCog(commands.Cog):
             teams = get_teams_for_season(season["id"])
             team_lookup = {t["id"]: t for t in teams}
             standings_lookup = {r["team_id"]: r for r in get_standings(season["id"])}
-            preview_embed = build_matchup_preview_embed(season, week, pairings, team_lookup, match_time_labels, standings_lookup=standings_lookup, round_label=round_label)
+            condition = condition_for_week(season["id"], week)
+            preview_embed = build_matchup_preview_embed(season, week, pairings, team_lookup, match_time_labels, standings_lookup=standings_lookup, round_label=round_label, condition=condition)
             # @everyone -- this post is the only heads-up coaches get
             # that this week's real kickoff times exist before those
             # times start passing (lineups lock per-match now, not all
@@ -1026,8 +1028,13 @@ class VoltballCog(commands.Cog):
             team_a.name = team_a_row["team_name"]
             team_b.name = team_b_row["team_name"]
 
-            result = resolve_match(team_a, team_b)
+            # Weekly match-day condition -- derived from (season, week),
+            # same for every match that week, and the site's
+            # conditions.js computes the identical answer.
+            condition = condition_for_week(season["id"], week)
+            result = resolve_match(team_a, team_b, condition=condition)
             recap = build_recap(result, team_a, team_b)
+            recap["condition"] = condition["key"]
             winner_id = team_a_row["id"] if result["winner"] == team_a.name else team_b_row["id"]
             if is_championship_week:
                 champion_name = team_a_row["team_name"] if winner_id == team_a_row["id"] else team_b_row["team_name"]
@@ -1268,9 +1275,14 @@ class VoltballCog(commands.Cog):
                     continue
 
                 link = f"{SITE_BASE_URL}results.html?live={match['id']}"
+                # Matches resolved before conditions existed have no
+                # "condition" in their recap -- treat as Clear Skies.
+                match_condition_key = (match.get("recap") or {}).get("condition") or CLEAR
+                match_condition = {"key": match_condition_key, **CONDITIONS.get(match_condition_key, CONDITIONS[CLEAR])}
                 kickoff_embed = build_kickoff_embed(
                     team_a_row["team_name"], team_b_row["team_name"],
                     match["week_number"], match["is_playoff"], link,
+                    condition=match_condition,
                 )
                 # Tag both coaches so they actually see their kickoff go
                 # live -- CPU teams (is_cpu, no owner_discord_id) are

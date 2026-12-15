@@ -467,7 +467,7 @@ def build_team(name: str, coach_hero_type: Optional[str], formation: str,
 
 
 def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
-                   events_denied: bool = False, team_key: str = None) -> dict:
+                   events_denied: bool = False, team_key: str = None, condition: Optional[dict] = None) -> dict:
     """
     Computes one team's base Quarter Voltage against one opponent — formation
     math + random events only. Coach signature plays are layered on afterward
@@ -484,6 +484,13 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
                  # don't get an isolable per-line point delta).
 
     consts = _tempo_event_constants(offense_team.tempo)
+    cond = (condition or {}).get("effects") or {}
+    em = cond.get("event_chance_mult", 1.0)
+    if em != 1.0:
+        for k in list(consts):
+            if k.endswith("_CHANCE") and k != "INJURY_CHANCE":
+                consts[k] = min(1.0, consts[k] * em)
+    pm = cond.get("position_mult", {})
 
     striker_pool = offense_team.pool("Striker", "VLT")
     mid_pool     = offense_team.pool("Mid", "SPK")
@@ -500,6 +507,8 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
                           + striker_secondary_pool * OFFENSE_WEIGHT_SECONDARY)
     mid_component     = (mid_pool * PLAYMAKING_WEIGHT_PRIMARY
                           + mid_secondary_pool * PLAYMAKING_WEIGHT_SECONDARY)
+    striker_component *= pm.get("Striker", 1.0)
+    mid_component     *= pm.get("Mid", 1.0)
 
     if events_denied:
         log.append(f"  🐊 **DEATH ROLL** — {defense_team.name}'s defense stuffs {offense_team.name} before the play even develops!")
@@ -534,14 +543,14 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
 
     # ── Guard events ── (not subject to events_denied — that only covers the offense_team's own attacking events above)
     shutdown = (not events_denied) and random.random() < consts["GUARD_SHUTDOWN_CHANCE"]
-    defense_reduction = 0.0 if shutdown else min(opp_guard_pool * DEFENSE_RATE, DEFENSE_CAP)
+    defense_reduction = 0.0 if shutdown else min(opp_guard_pool * pm.get("Guard", 1.0) * DEFENSE_RATE * cond.get("defense_mult", 1.0), DEFENSE_CAP)
     if shutdown:
         log.append(f"  🛑 **SHUTDOWN** — {offense_team.name} blows right past {defense_team.name}'s defense, untouched!")
         events.append({"quarter": quarter_num, "kind": "shutdown", "icon": "🛑", "team": team_key,
                         "text": f"{offense_team.name} blows right past {defense_team.name}'s defense, untouched.", "delta": None})
 
     turnover_bonus = (own_guard_pool * TURNOVER_RATE_PRIMARY
-                       + own_guard_secondary_pool * TURNOVER_RATE_SECONDARY)
+                       + own_guard_secondary_pool * TURNOVER_RATE_SECONDARY) * pm.get("Guard", 1.0)
     if not events_denied and random.random() < consts["GUARD_INTERCEPTION_CHANCE"]:
         extra = own_guard_pool * consts["GUARD_INTERCEPTION_RATE"]
         turnover_bonus += extra
@@ -551,7 +560,18 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
 
     quarter_voltage = (base_offense * (1 - defense_reduction) + turnover_bonus) * offense_team.momentum_multiplier
     quarter_voltage *= consts["EV_MULT"]
-    quarter_voltage *= qb_multiplier(offense_team.pool("QB", "SPK"))
+    qbm = qb_multiplier(offense_team.pool("QB", "SPK"))
+    qs = cond.get("qb_scale", 1.0)
+    if qs != 1.0:
+        raw = 1.0 + (offense_team.pool("QB", "SPK") - QB_BASELINE_SPK) * QB_MULT_RATE * qs
+        qbm = max(1.0 - (1.0 - QB_MULT_MIN) * qs, min(1.0 + (QB_MULT_MAX - 1.0) * qs, raw))
+    quarter_voltage *= qbm
+    late = cond.get("late_tempo")
+    if late and quarter_num >= late["from_quarter"]:
+        if offense_team.tempo >= late["aggressive_at"]:
+            quarter_voltage *= late["aggressive_mult"]
+        elif offense_team.tempo <= late["controlled_at"]:
+            quarter_voltage *= late["controlled_mult"]
 
     if offense_team.auto_lineup_penalty:
         quarter_voltage *= NO_LINEUP_PENALTY
@@ -589,7 +609,8 @@ def _opp_event_text(team: "Team", opponent: "Team") -> str:
 
 def _apply_signature(quarter_num: int, team: "Team", opponent: "Team",
                       base_result: dict, opp_base_result: dict,
-                      own_running_total: float, opp_running_total: float) -> tuple[float, list]:
+                      own_running_total: float, opp_running_total: float,
+                      condition: Optional[dict] = None) -> tuple[float, list]:
     """
     Applies a team's coach signature play for this quarter. Returns
     (voltage_delta, log_lines). Only affects `team`'s own score EXCEPT
@@ -629,7 +650,11 @@ def _apply_signature(quarter_num: int, team: "Team", opponent: "Team",
             # Cheap approximation: refund the amount the reduction cost this team.
             base_offense = base_result["striker_component"] + base_result["mid_component"]
             opp_guard_pool = opponent.pool("Guard", "INS")
-            reduction = min(opp_guard_pool * DEFENSE_RATE, DEFENSE_CAP)
+            # Same reduction _base_quarter applied, including this week's
+            # match-day condition (Rain / Fast Turf change it).
+            cond = (condition or {}).get("effects") or {}
+            reduction = min(opp_guard_pool * cond.get("position_mult", {}).get("Guard", 1.0)
+                            * DEFENSE_RATE * cond.get("defense_mult", 1.0), DEFENSE_CAP)
             refund = base_offense * reduction
             if refund > 0:
                 log.append(f"  🦸 **{label}** — {team.name} bulldozes straight through the defense (+{round(refund,1)}).")
@@ -728,7 +753,7 @@ def roll_injuries(team: "Team") -> list["ZappyPlayer"]:
     return injured
 
 
-def resolve_match(team_a: Team, team_b: Team) -> dict:
+def resolve_match(team_a: Team, team_b: Team, condition: Optional[dict] = None) -> dict:
     """
     Resolves a full 4-quarter Voltball match between two teams.
 
@@ -760,6 +785,14 @@ def resolve_match(team_a: Team, team_b: Team) -> dict:
     log = [f"🏟️ **VOLTBALL MATCH** — {team_a.name} ({team_a.formation}) vs. {team_b.name} ({team_b.formation})", ""]
     events = []
 
+    # Match-day condition (voltball_conditions). None or Clear Skies plays
+    # exactly as before; anything else is announced before kickoff.
+    if condition and condition.get("effects"):
+        cond_text = f"{condition['name']}: {condition['summary']}"
+        log.insert(1, f"{condition['emoji']} **MATCH-DAY CONDITION** — {cond_text}")
+        events.append({"quarter": 1, "kind": "condition", "icon": condition["emoji"], "team": None,
+                        "text": cond_text, "delta": None})
+
     score_a, score_b = 0.0, 0.0
     quarter_breakdown = []
 
@@ -770,13 +803,13 @@ def resolve_match(team_a: Team, team_b: Team) -> dict:
         a_denies_b = team_a.signature and team_a.signature["type"] == "deny_chance" and random.random() < team_a.signature["chance"]
         b_denies_a = team_b.signature and team_b.signature["type"] == "deny_chance" and random.random() < team_b.signature["chance"]
 
-        result_a = _base_quarter(q, team_a, team_b, events_denied=b_denies_a, team_key="a")
-        result_b = _base_quarter(q, team_b, team_a, events_denied=a_denies_b, team_key="b")
+        result_a = _base_quarter(q, team_a, team_b, events_denied=b_denies_a, team_key="a", condition=condition)
+        result_b = _base_quarter(q, team_b, team_a, events_denied=a_denies_b, team_key="b", condition=condition)
         events.extend(result_a["events"])
         events.extend(result_b["events"])
 
-        sig_delta_a, sig_log_a, target_a = _apply_signature(q, team_a, team_b, result_a, result_b, score_a, score_b)
-        sig_delta_b, sig_log_b, target_b = _apply_signature(q, team_b, team_a, result_b, result_a, score_b, score_a)
+        sig_delta_a, sig_log_a, target_a = _apply_signature(q, team_a, team_b, result_a, result_b, score_a, score_b, condition)
+        sig_delta_b, sig_log_b, target_b = _apply_signature(q, team_b, team_a, result_b, result_a, score_b, score_a, condition)
 
         voltage_a = result_a["voltage"] + (sig_delta_a if target_a == "self" else 0)
         voltage_b = result_b["voltage"] + (sig_delta_b if target_b == "self" else 0)
@@ -950,6 +983,7 @@ def resolve_match(team_a: Team, team_b: Team) -> dict:
         "injured_b": [{"asset_id": z.asset_id, "name": z.name} for z in injured_b],
         "log": log,
         "log_text": "\n".join(log),
+        "condition": (condition or {}).get("key", "clear"),
     }
 
 
