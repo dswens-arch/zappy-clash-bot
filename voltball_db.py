@@ -357,6 +357,12 @@ def get_playoff_round_winners(season_id: str, week_number: int) -> list[str]:
     winners to build the championship pairing). Order isn't meaningful
     here: a 2-team final doesn't care which winner lands in team_a vs
     team_b, so no attempt is made to preserve semifinal seed order.
+
+    Also counts forfeit winners. A forfeit writes no voltball_matches
+    row, only voltball_schedule.forfeit_winner_team_id -- so before this,
+    a forfeited semifinal left only 1 winner and the final never got
+    built. Fill-ins mean forfeits shouldn't happen any more; this is
+    the safety net in case one does.
     """
     db = get_supabase()
     rows = (
@@ -368,7 +374,29 @@ def get_playoff_round_winners(season_id: str, week_number: int) -> list[str]:
         .execute()
         .data
     ) or []
-    return [r["winner_team_id"] for r in rows]
+    winners = [r["winner_team_id"] for r in rows if r.get("winner_team_id")]
+
+    try:
+        forfeit_rows = (
+            db.table("voltball_schedule")
+            .select("forfeit_winner_team_id")
+            .eq("season_id", season_id)
+            .eq("week_number", week_number)
+            .eq("is_playoff", True)
+            .eq("is_forfeit", True)
+            .execute()
+            .data
+        ) or []
+    except Exception as e:
+        # is_forfeit / forfeit_winner_team_id columns missing (see
+        # voltball_forfeit_migration.sql) -- fall back to matches only.
+        print(f"[voltball] get_playoff_round_winners: couldn't read forfeit winners (non-fatal): {e}")
+        forfeit_rows = []
+    for r in forfeit_rows:
+        wid = r.get("forfeit_winner_team_id")
+        if wid and wid not in winners:
+            winners.append(wid)
+    return winners
 
 
 def update_standings_after_match(season_id: str, winner_team_id: str, loser_team_id: str,
