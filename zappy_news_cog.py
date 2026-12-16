@@ -41,7 +41,7 @@ import os
 import random
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time as dt_time
 from zoneinfo import ZoneInfo
 
 import discord
@@ -54,6 +54,7 @@ from zappy_collection import ZAPPY_COLLECTION
 from zappy_news_card import render_news_card
 from zappy_news_feeds import NewsFeeds
 from zappy_news_sparks import spark_color, spark_image_url
+import voltball_power_rankings as PR
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,14 @@ ACTIVE_SEGMENTS: set[str] = (set(SEGMENTS) if _raw_active == "all"
 # Event-triggered "breaking" kinds that may fire: upset (late-round Clash upsets),
 # drop (NFT prizes won), chain_record (a chain ending as a new record / 10+ links),
 # chain_milestone (live 10/25/50/100 link pings - noisy, off by default).
+# Weekly VoltBall power rankings: a fixed Wednesday-noon post (not part of the
+# random rotation above). Set NEWS_POWER_RANKINGS=0 to turn it off.
+POWER_RANKINGS_ENABLED = os.environ.get("NEWS_POWER_RANKINGS", "1") not in ("0", "false", "False", "")
+POWER_RANKINGS_WEEKDAY = 2            # Monday=0 ... Wednesday=2
+POWER_RANKINGS_TIME = dt_time(hour=12, minute=0, tzinfo=NEWS_TZ)
+POWER_RANKINGS_SHOWN = 5
+VOLTBALL_SITE = "https://voltball.xyz/"
+
 BREAKING_KINDS: set[str] = {x.strip() for x in os.environ.get(
     "NEWS_BREAKING_KINDS", "upset,drop,chain_record").lower().split(",") if x.strip()}
 
@@ -184,6 +193,9 @@ class ZappyNewsCog(commands.Cog):
             "voltball_scores": self.seg_voltball_scores,
             "office_gossip":   self.seg_office_gossip,
             "hall_of_records": self.seg_hall_of_records,
+            # Not in the rotation (SEGMENTS) -- posted by power_rankings_weekly,
+            # or on demand with /news_now.
+            "power_rankings":  self.seg_power_rankings,
         }
 
     # ── lifecycle ──────────────────────────────────────────────────────────────
@@ -195,6 +207,8 @@ class ZappyNewsCog(commands.Cog):
             self.scheduler.start()
         if not self.breaking_watch.is_running():
             self.breaking_watch.start()
+        if POWER_RANKINGS_ENABLED and not self.power_rankings_weekly.is_running():
+            self.power_rankings_weekly.start()
 
     def _first_post_time(self) -> datetime:
         """Start almost immediately after a deploy, but never spam on restarts:
@@ -211,6 +225,7 @@ class ZappyNewsCog(commands.Cog):
     async def cog_unload(self):
         self.scheduler.cancel()
         self.breaking_watch.cancel()
+        self.power_rankings_weekly.cancel()
 
     async def _q(self, fn):
         return await asyncio.to_thread(fn)
@@ -390,6 +405,23 @@ class ZappyNewsCog(commands.Cog):
     async def _before_breaking(self):
         await self.bot.wait_until_ready()
 
+    @tasks.loop(time=POWER_RANKINGS_TIME)
+    async def power_rankings_weekly(self):
+        """Wednesday at noon: VoltBall power rankings (a bracket preview in playoff weeks)."""
+        try:
+            if not self.enabled or self._local_now().weekday() != POWER_RANKINGS_WEEKDAY:
+                return
+            async with self._post_lock:
+                story = await self.seg_power_rankings()
+                if story:
+                    await self.broadcast("power_rankings", story, breaking=False, log_key="power_rankings")
+        except Exception as e:
+            print(f"[news] power rankings error: {e}")
+
+    @power_rankings_weekly.before_loop
+    async def _before_power_rankings(self):
+        await self.bot.wait_until_ready()
+
     # ── choose + post ──────────────────────────────────────────────────────────
 
     def _ordered_segments(self, forced: str | None = None) -> list[str]:
@@ -479,8 +511,8 @@ class ZappyNewsCog(commands.Cog):
                 art_items = [{"path": anchor.image_path, "url": anchor.image_url}]
         card = await render_news_card(
             agent_name=anchor.name, art_items=art_items,
-            segment_label="DEVELOPING STORY" if breaking else label,
-            headline=story["headline"], lines=story.get("body", []),
+            segment_label="DEVELOPING STORY" if breaking else story.get("card_label", label),
+            headline=story.get("card_headline", story["headline"]), lines=story.get("card_lines", story.get("body", [])),
             accent=story.get("accent") or meta["accent"], breaking=breaking, footer=story.get("source"),
         )
         msg = await channel.send(
@@ -649,6 +681,99 @@ class ZappyNewsCog(commands.Cog):
         winner = tname.get(lead.get("winner_team_id"), "the winners")
         return {"headline": f"Voltball {'playoffs' if playoff else f'Week {week}'}: {winner} take it",
                 "body": [line(m) for m in ms[:3]], "seen": [key]}
+
+    async def seg_power_rankings(self) -> dict | None:
+        """VoltBall power rankings for the season being played (see voltball_power_rankings.py).
+        In playoff weeks it's a preview of that week's playoff games instead."""
+        seasons = (await self._q(lambda: self.db.table("voltball_seasons").select("*")
+                                 .in_("status", ["active", "playoffs"]).order("created_at", desc=True)
+                                 .execute())).data or []
+        season = next((x for x in seasons if not x.get("is_test")), None)
+        if not season:
+            return None
+        sid = season["id"]
+        matches = (await self._q(lambda: self.db.table("voltball_matches")
+                                 .select("id,week_number,is_playoff,team_a_id,team_b_id,team_a_score,team_b_score,winner_team_id")
+                                 .eq("season_id", sid).not_.is_("recap_posted_at", "null").execute())).data or []
+        schedule = (await self._q(lambda: self.db.table("voltball_schedule").select("*")
+                                  .eq("season_id", sid).execute())).data or []
+        teams = (await self._q(lambda: self.db.table("voltball_teams").select("id,team_name,hero_type")
+                               .eq("season_id", sid).execute())).data or []
+        tinfo = {t["id"]: t for t in teams}
+        name_of = lambda tid: (tinfo.get(tid) or {}).get("team_name") or "Mystery Team"
+        forfeits = [r for r in schedule if r.get("is_forfeit")]
+        reg_weeks = [m["week_number"] for m in matches if not m.get("is_playoff")]
+        reg_weeks += [f["week_number"] for f in forfeits if not f.get("is_playoff")
+                      and f["week_number"] <= season.get("week_count", 0)]
+        if not reg_weeks:
+            return None
+        through = min(max(reg_weeks), season.get("week_count") or max(reg_weeks))
+        r = PR.build_rankings(matches, forfeits, through)
+        order = r["order"]
+        if not order:
+            return None
+
+        if season.get("status") == "playoffs":
+            week = season.get("current_week")
+            key = f"pr:{sid}:playoffs:{week}"
+            if key in self.seen:
+                return None
+            played = {(m["team_a_id"], m["team_b_id"]) for m in matches if m["week_number"] == week}
+            games = [p for p in schedule if p.get("is_playoff") and p.get("week_number") == week
+                     and not p.get("is_forfeit") and (p["team_a_id"], p["team_b_id"]) not in played]
+            if not games:
+                return None
+            lines = []
+            for p in games:
+                ra, rb = r["lines"].get(p["team_a_id"]), r["lines"].get(p["team_b_id"])
+                rec = lambda x: f" ({PR.record(x)})" if x else ""
+                when = self._kickoff_text(p.get("scheduled_kickoff_at"))
+                lines.append(f"**{name_of(p['team_a_id'])}**{rec(ra)} vs **{name_of(p['team_b_id'])}**{rec(rb)}{when}")
+            return {"segment": "power_rankings", "label": "VOLTBALL PLAYOFF PREVIEW",
+                    "headline": f"Playoff preview: {len(games)} game{'s' if len(games) != 1 else ''} this week",
+                    "body": lines, "card_lines": [x.replace("**", "") for x in lines][:6],
+                    "say": [f"Full bracket: <{VOLTBALL_SITE}bracket.html>"],
+                    "source": "voltball.xyz", "seen": [key]}
+
+        key = f"pr:{sid}:{through}"
+        if key in self.seen:
+            return None
+        top = order[:POWER_RANKINGS_SHOWN]
+        body, card = [], []
+        for i, tid in enumerate(top, start=1):
+            line = r["lines"][tid]
+            arrow = PR.movement(tid, i, r["prev"])
+            arrow = f" {arrow}" if arrow != "—" else ""
+            body.append(f"**{i}. {name_of(tid)}** ({PR.record(line)}){arrow} · {PR.blurb(line, name_of, through)}")
+            card.append(f"{i}. {name_of(tid)}  {PR.record(line)}")
+        say = []
+        upcoming = [p for p in schedule if p.get("week_number") == through + 1 and not p.get("is_playoff")]
+        gotw = PR.game_of_the_week(upcoming, order)
+        if gotw:
+            pos = {tid: i + 1 for i, tid in enumerate(order)}
+            when = self._kickoff_text(gotw.get("scheduled_kickoff_at"))
+            say.append(f"Game of the week: #{pos[gotw['team_a_id']]} {name_of(gotw['team_a_id'])} vs "
+                       f"#{pos[gotw['team_b_id']]} {name_of(gotw['team_b_id'])}{when}.")
+        say.append(f"Full standings: <{VOLTBALL_SITE}standings.html>")
+        leader = top[0]
+        verb = "hold" if r["prev"].get(leader) == 1 else "take"
+        hero = (tinfo.get(leader) or {}).get("hero_type")
+        art = ([{"path": f"zappy-images-full/hero_{hero}.jpg", "url": HERO_IMAGES.get(hero),
+                 "caption": f"#1 {name_of(leader)}"}] if hero and HERO_IMAGES.get(hero) else None)
+        return {"segment": "power_rankings",
+                "headline": f"Week {through} Power Rankings: {name_of(leader)} {verb} the top spot",
+                "card_label": f"POWER RANKINGS · WEEK {through}",
+                "card_headline": f"{name_of(leader)} {verb} the top spot",
+                "body": body, "card_lines": card, "say": say, "art_items": art,
+                "source": "voltball.xyz", "seen": [key]}
+
+    def _kickoff_text(self, iso: str | None) -> str:
+        """', Sunday 11:00 AM' in league time, or '' when no time is set yet."""
+        dt = _parse(iso)
+        if not dt:
+            return ""
+        local = dt.astimezone(NEWS_TZ)
+        return f", {local.strftime('%A')} {local.strftime('%I:%M %p').lstrip('0')}"
 
     async def seg_office_gossip(self) -> dict | None:
         """Office news, shown with the Sparks involved (not the filing agent)."""
@@ -828,7 +953,8 @@ class ZappyNewsCog(commands.Cog):
     @app_commands.command(name="news_now", description="(Admin) Post a Zappy Agent Wire report right now.")
     @app_commands.describe(segment="Which segment to run (default: random)")
     @app_commands.choices(segment=[app_commands.Choice(name=k.replace("_", " "), value=k) for k in SEGMENTS]
-                          + [app_commands.Choice(name="breaking check", value="breaking")])
+                          + [app_commands.Choice(name="power rankings", value="power_rankings"),
+                             app_commands.Choice(name="breaking check", value="breaking")])
     @app_commands.default_permissions(manage_guild=True)
     async def news_now(self, interaction: discord.Interaction, segment: app_commands.Choice[str] | None = None):
         await interaction.response.defer(ephemeral=True)
