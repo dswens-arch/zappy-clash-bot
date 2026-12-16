@@ -343,11 +343,39 @@ def get_standings(season_id: str) -> list[dict]:
         raw = (r.get("points_for") or 0) - (r.get("points_against") or 0)
         return math.floor(raw * 10 + 0.5) / 10
 
+    # team_id first, ascending, as the last tiebreak: the sort below is
+    # stable, so a full tie (same wins, diff and PF) always lands in the
+    # same order. Playoff seeds are rebuilt from this list every week,
+    # so it has to come out identical every time. standings.html and
+    # bracket.html break ties the same way.
+    rows.sort(key=lambda r: str(r.get("team_id") or ""))
     rows.sort(
         key=lambda r: (r.get("wins") or 0, _diff(r), r.get("points_for") or 0),
         reverse=True,
     )
     return rows
+
+
+def get_playoff_state(season: dict, last_done_week: int | None = None) -> dict:
+    """
+    Both playoff brackets for a season, rebuilt from the final regular
+    season standings and the playoff results so far (see
+    voltball_playoffs). last_done_week defaults to the week before
+    current_week -- the latest week that has fully resolved.
+    """
+    from voltball_playoffs import build_all, plan_for_count
+
+    ranked = [r["team_id"] for r in get_standings(season["id"])]
+    first = season["week_count"] + 1
+    if last_done_week is None:
+        last_done_week = (season.get("current_week") or first) - 1
+    plan = plan_for_count(len(ranked))
+    results = {}
+    for w in range(first, first + plan["rounds"]):
+        if w > last_done_week + 1:
+            break
+        results[w] = set(get_playoff_round_winners(season["id"], w))
+    return build_all(ranked, results, first, last_done_week=last_done_week)
 
 
 def get_playoff_round_winners(season_id: str, week_number: int) -> list[str]:

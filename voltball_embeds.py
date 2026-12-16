@@ -34,7 +34,7 @@ def _record_str(team_id, standings_lookup: dict) -> str:
 
 
 def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playoff: bool, link: str,
-                          condition: dict | None = None) -> discord.Embed:
+                          condition: dict | None = None, playoff_label: str | None = None) -> discord.Embed:
     """
     Posted once this match's broadcast slot actually arrives (see the
     `post_ready_kickoffs` loop in voltball_cog.py) -- matches are
@@ -46,7 +46,9 @@ def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playof
     who clicks in from here sees the same beats land at the same time,
     not a private replay per viewer.
     """
-    title_prefix = "🏆 PLAYOFF MATCH" if is_playoff else "🏈 Voltball"
+    # playoff_label: e.g. "🏆 PLAYOFF QUARTERFINAL" or "🎗️ CONSOLATION
+    # FINAL" (voltball_playoffs.match_label); plain playoff title if None.
+    title_prefix = playoff_label or ("🏆 PLAYOFF MATCH" if is_playoff else "🏈 Voltball")
     embed = discord.Embed(
         title=f"{title_prefix}: {team_a_name} vs {team_b_name}",
         description=(
@@ -63,7 +65,8 @@ def build_kickoff_embed(team_a_name: str, team_b_name: str, week: int, is_playof
 
 def build_recap_post_embed(recap: dict, team_a_name: str, team_b_name: str,
                              team_a_score: float, team_b_score: float,
-                             week: int, is_playoff: bool, replay_link: str) -> discord.Embed:
+                             week: int, is_playoff: bool, replay_link: str,
+                             playoff_label: str | None = None) -> discord.Embed:
     """
     Posted once the site's live playback would have finished (see the
     `post_ready_recaps` loop in voltball_cog.py) -- the "after the game"
@@ -71,7 +74,7 @@ def build_recap_post_embed(recap: dict, team_a_name: str, team_b_name: str,
     `recap` dict build_recap() computed at resolution time, so this text
     can never disagree with what the site's own recap panel shows.
     """
-    title_prefix = "🏆 PLAYOFF FINAL" if is_playoff else "🏈 Final"
+    title_prefix = playoff_label or ("🏆 PLAYOFF FINAL" if is_playoff else "🏈 Final")
     # Bold the winner's name+score only, not the loser's -- a plain tie
     # (both plain) is defensive only; Nine Lives correction means ties
     # shouldn't actually reach this embed in practice.
@@ -200,7 +203,8 @@ def build_lineups_embed(season: dict, week: int, week_lineups: list[dict]) -> di
 def build_matchup_preview_embed(season: dict, week: int, pairings: list[dict],
                                   team_lookup: dict, match_time_lookup: dict | None = None,
                                   standings_lookup: dict | None = None, round_label: str | None = None,
-                                  condition: dict | None = None) -> discord.Embed:
+                                  condition: dict | None = None,
+                                  bracket_lookup: dict | None = None) -> discord.Embed:
     """
     "This Week's Matchups" — posted automatically once the weekly
     deadline passes and lineups lock, BEFORE match results are resolved.
@@ -223,9 +227,12 @@ def build_matchup_preview_embed(season: dict, week: int, pairings: list[dict],
     each team's current W-L shows next to their name. None/missing for
     a team (e.g. Week 1, before anything's been played) just omits it
     rather than showing a misleading "(0-0)".
-    round_label: "Semifinal" / "Championship" for playoff rounds, None
-    for a regular-season week — swaps the title so a playoff round reads
-    as the occasion it is, not just "Week 17."
+    round_label: e.g. "Playoff Quarterfinals + Consolation Bracket" for a
+    playoff week, None for a regular-season week — swaps the title so a
+    playoff round reads as the occasion it is, not just "Week 17."
+    bracket_lookup: {team_id: ("title"|"consolation", seed)} -- playoff
+    weeks only. Splits the games into a Playoffs field and a Consolation
+    Bracket field and shows each team's seed instead of its record.
     """
     standings_lookup = standings_lookup or {}
     match_time_lookup = match_time_lookup or {}
@@ -236,17 +243,27 @@ def build_matchup_preview_embed(season: dict, week: int, pairings: list[dict],
         color=discord.Color.gold() if round_label else discord.Color.orange(),
     )
 
-    lines = []
+    groups = {}  # field name -> lines, in insertion order
     for pairing in pairings:
         team_a = team_lookup[pairing["team_a_id"]]
         team_b = team_lookup[pairing["team_b_id"]]
-        record_a = _record_str(pairing["team_a_id"], standings_lookup)
-        record_b = _record_str(pairing["team_b_id"], standings_lookup)
+        field_name = "Matchups"
+        if bracket_lookup and pairing["team_a_id"] in bracket_lookup:
+            bracket, seed_a = bracket_lookup[pairing["team_a_id"]]
+            seed_b = (bracket_lookup.get(pairing["team_b_id"]) or (None, None))[1]
+            field_name = "🎗️ Consolation Bracket" if bracket == "consolation" else "🏆 Playoffs"
+            record_a = f" (#{seed_a})" if seed_a else ""
+            record_b = f" (#{seed_b})" if seed_b else ""
+        else:
+            record_a = _record_str(pairing["team_a_id"], standings_lookup)
+            record_b = _record_str(pairing["team_b_id"], standings_lookup)
         kickoff_time = match_time_lookup.get((pairing["team_a_id"], pairing["team_b_id"]))
         time_suffix = f"  —  🕒 {kickoff_time}" if kickoff_time else ""
-        lines.append(f"**{team_a['team_name']}**{record_a}  vs  **{team_b['team_name']}**{record_b}{time_suffix}")
+        groups.setdefault(field_name, []).append(
+            f"**{team_a['team_name']}**{record_a}  vs  **{team_b['team_name']}**{record_b}{time_suffix}")
 
-    embed.add_field(name="Matchups", value="\n\n".join(lines), inline=False)
+    for field_name in sorted(groups, key=lambda n: 1 if "Consolation" in n else 0):
+        embed.add_field(name=field_name, value="\n\n".join(groups[field_name]), inline=False)
     # condition: this week's match-day condition (voltball_conditions),
     # shown so coaches can pick a formation/Tempo that suits it.
     if condition:
@@ -267,6 +284,33 @@ def build_champion_embed(season: dict, champion_name: str) -> discord.Embed:
         description=f"# 👑 {champion_name}\n\nCongratulations — the season is complete!",
         color=discord.Color.gold(),
     )
+    return embed
+
+
+def build_consolation_champion_embed(season: dict, champion_name: str) -> discord.Embed:
+    """Posted right after the champion embed when the consolation final resolves."""
+    return discord.Embed(
+        title=f"🎗️ {season['name']} Consolation Bracket Winner",
+        description=f"# {champion_name}\n\nWon the consolation bracket to close out the season.",
+        color=discord.Color.teal(),
+    )
+
+
+def build_bracket_update_embed(season: dict, round_label: str, title_lines: list[str],
+                               consolation_lines: list[str], bracket_link: str) -> discord.Embed:
+    """
+    Posted when a playoff week wraps, in place of the standings table
+    (playoff games don't change standings): who won in each bracket.
+    """
+    embed = discord.Embed(
+        title=f"🏆 {round_label}: Results",
+        description=f"[See the full bracket]({bracket_link})",
+        color=discord.Color.gold(),
+    )
+    if title_lines:
+        embed.add_field(name="🏆 Playoffs", value="\n".join(title_lines), inline=False)
+    if consolation_lines:
+        embed.add_field(name="🎗️ Consolation Bracket", value="\n".join(consolation_lines), inline=False)
     return embed
 
 

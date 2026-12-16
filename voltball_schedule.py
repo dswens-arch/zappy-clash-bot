@@ -96,12 +96,13 @@ def save_schedule(season_id: str, team_ids: list[str], week_count: int, shuffle_
 
 def save_playoff_round(season_id: str, week_number: int, pairings: list[tuple[str, str]]):
     """
-    Writes a single playoff round's pairings — 2 semifinal matchups, or
-    the 1 championship matchup. Unlike save_schedule(), this is called
+    Writes a single playoff week's pairings: every real game in that
+    round of the title bracket and the consolation bracket (see
+    voltball_playoffs.py). Unlike save_schedule(), this is called
     incrementally, once per round, as each round's outcome determines
-    the next: semifinal winners aren't known until the semifinal week
-    actually resolves, so the championship pairing can't be generated
-    up front the way the regular season's full schedule can.
+    the next: a round's winners aren't known until its week actually
+    resolves, so later rounds can't be generated up front the way the
+    regular season's full schedule can.
     """
     rows = [
         {"season_id": season_id, "week_number": week_number, "team_a_id": a, "team_b_id": b, "is_playoff": True}
@@ -122,8 +123,8 @@ def get_week_pairings(season_id: str, week_number: int) -> list[dict]:
     until that pairing's match has actually been simulated.
 
     Deliberately does NOT filter by is_playoff — regular season weeks
-    are always 1..week_count and playoff weeks are always week_count+1
-    (semis) / week_count+2 (final), so week numbers never collide
+    are always 1..week_count and playoff weeks always come after
+    week_count (week_count+1 onward), so week numbers never collide
     between phases. A given week is unambiguously one or the other.
     """
     db = get_supabase()

@@ -39,6 +39,7 @@ from algorand_lookup import fetch_zappy_traits
 from voltball_db import (
     get_active_or_playoff_season, get_upcoming_season, get_open_season, get_team_by_owner, get_team_by_id, get_teams_for_season,
     get_lineup, get_week_lineups, create_cpu_team, get_standings, get_playoff_round_winners, update_standings_after_match, record_injuries,
+    get_playoff_state,
     get_guild_config, set_guild_config, create_season, list_seasons, wipe_season, save_season_zappy_stats,
 )
 from voltball_schedule import (
@@ -50,6 +51,11 @@ from voltball_rarity import get_rarity_tier
 from voltball_embeds import (
     build_match_embed, build_standings_embed, build_champion_embed, build_lineups_embed,
     build_matchup_preview_embed, build_kickoff_embed, build_recap_post_embed,
+    build_consolation_champion_embed, build_bracket_update_embed,
+)
+from voltball_playoffs import (
+    TITLE, CONSOLATION, plan_for_count, round_games, bracket_champion, week_label as playoff_week_label,
+    match_label as playoff_match_label,
 )
 from voltball_position_fit import get_position_fit, rank_collection_for_position, label_for_held_zappy
 from database import get_supabase, get_wallet
@@ -196,6 +202,21 @@ def _get_late_pairings(late_seconds: int) -> list[dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=late_seconds)).isoformat()
     return get_due_pairings(cutoff)
 
+
+
+def _bracket_round_lines(rounds: list, round_index: int, name_of) -> list[str]:
+    """One line per game decided in this round: 'Winner (#1) beat Loser (#8)'."""
+    if round_index >= len(rounds):
+        return []
+    lines = []
+    for e in rounds[round_index]:
+        if e["kind"] != "game" or not e["winner"]:
+            continue
+        loser = e["b"] if e["winner"] == e["a"] else e["a"]
+        ws = e["seed_a"] if e["winner"] == e["a"] else e["seed_b"]
+        ls = e["seed_b"] if e["winner"] == e["a"] else e["seed_a"]
+        lines.append(f"**{name_of(e['winner'])}** (#{ws}) beat {name_of(loser)} (#{ls})")
+    return lines
 
 class VoltballCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -413,11 +434,8 @@ class VoltballCog(commands.Cog):
             if not is_open:
                 await interaction.followup.send(f"Week {week} isn't open yet — run `/voltball_open_week` without `repost` first.", ephemeral=True)
                 return
-            week_count = season["week_count"]
             is_playoff_week = season["status"] == "playoffs"
-            round_label = None
-            if is_playoff_week:
-                round_label = "Semifinal" if week == week_count + 1 else "Championship"
+            round_label = self._playoff_round_label(season, week) if is_playoff_week else None
             pairings = sorted(get_week_pairings(season["id"], week), key=lambda p: p["scheduled_kickoff_at"])
             match_time_labels = {
                 (p["team_a_id"], p["team_b_id"]): _fmt_kickoff_time(p["scheduled_kickoff_at"]) for p in pairings
@@ -818,11 +836,8 @@ class VoltballCog(commands.Cog):
         """
         db = get_supabase()
         week = season["current_week"]
-        week_count = season["week_count"]
         is_playoff_week = season["status"] == "playoffs"
-        round_label = None
-        if is_playoff_week:
-            round_label = "Semifinal" if week == week_count + 1 else "Championship"
+        round_label = self._playoff_round_label(season, week) if is_playoff_week else None
 
         pairings = get_week_pairings(season["id"], week)
         if not pairings:
@@ -888,7 +903,13 @@ class VoltballCog(commands.Cog):
             team_lookup = {t["id"]: t for t in teams}
             standings_lookup = {r["team_id"]: r for r in get_standings(season["id"])}
             condition = condition_for_week(season["id"], week)
-            preview_embed = build_matchup_preview_embed(season, week, pairings, team_lookup, match_time_labels, standings_lookup=standings_lookup, round_label=round_label, condition=condition)
+            bracket_lookup = None
+            if round_label:
+                try:
+                    bracket_lookup = get_playoff_state(season)["seeds"]
+                except Exception as e:
+                    print(f"[voltball] Week {week}: couldn't build playoff seeds for the preview (non-fatal): {e}")
+            preview_embed = build_matchup_preview_embed(season, week, pairings, team_lookup, match_time_labels, standings_lookup=standings_lookup, round_label=round_label, condition=condition, bracket_lookup=bracket_lookup)
             # @everyone -- this post is the only heads-up coaches get
             # that this week's real kickoff times exist before those
             # times start passing (lineups lock per-match now, not all
@@ -984,7 +1005,8 @@ class VoltballCog(commands.Cog):
         week = pairing["week_number"]
         week_count = season["week_count"]
         is_playoff_week = pairing["is_playoff"]
-        is_championship_week = is_playoff_week and week == week_count + 2
+        # The champion is read from the bracket once the season completes
+        # (see _post_standings_for_week); nothing to track per match.
         champion_name = None
 
         team_a_row = get_team_by_id(pairing["team_a_id"])
@@ -1016,14 +1038,12 @@ class VoltballCog(commands.Cog):
             print(f"[voltball] Week {week}: {team_a_row['team_name']} vs {team_b_row['team_name']} — both sides forfeit (fewer than 8 Zappies held), no match recorded.")
         elif team_a is None:
             print(f"[voltball] Week {week}: {team_a_row['team_name']} forfeits (fewer than 8 Zappies held) — {team_b_row['team_name']} advances, no match recorded.")
-            update_standings_after_match(season["id"], team_b_row["id"], team_a_row["id"], FORFEIT_WINNER_SCORE, FORFEIT_LOSER_SCORE)
-            if is_championship_week:
-                champion_name = team_b_row["team_name"]
+            if not is_playoff_week:  # playoff games don't count toward standings
+                update_standings_after_match(season["id"], team_b_row["id"], team_a_row["id"], FORFEIT_WINNER_SCORE, FORFEIT_LOSER_SCORE)
         elif team_b is None:
             print(f"[voltball] Week {week}: {team_b_row['team_name']} forfeits (fewer than 8 Zappies held) — {team_a_row['team_name']} advances, no match recorded.")
-            update_standings_after_match(season["id"], team_a_row["id"], team_b_row["id"], FORFEIT_WINNER_SCORE, FORFEIT_LOSER_SCORE)
-            if is_championship_week:
-                champion_name = team_a_row["team_name"]
+            if not is_playoff_week:  # playoff games don't count toward standings
+                update_standings_after_match(season["id"], team_a_row["id"], team_b_row["id"], FORFEIT_WINNER_SCORE, FORFEIT_LOSER_SCORE)
         else:
             team_a.name = team_a_row["team_name"]
             team_b.name = team_b_row["team_name"]
@@ -1036,8 +1056,6 @@ class VoltballCog(commands.Cog):
             recap = build_recap(result, team_a, team_b)
             recap["condition"] = condition["key"]
             winner_id = team_a_row["id"] if result["winner"] == team_a.name else team_b_row["id"]
-            if is_championship_week:
-                champion_name = team_a_row["team_name"] if winner_id == team_a_row["id"] else team_b_row["team_name"]
 
             # Pinned to the pairing's OWN announced time, not "now" --
             # this is the whole point: what was promised in the
@@ -1160,6 +1178,27 @@ class VoltballCog(commands.Cog):
         except Exception as e:
             print(f"[voltball] _complete_week_if_done failed for season {season_id} week {week}: {e}")
 
+    def _playoff_round_label(self, season: dict, week: int) -> str:
+        """'Playoff Quarterfinals + Consolation Bracket', 'Wild Card Round', ..."""
+        round_index = week - season["week_count"] - 1
+        try:
+            state = get_playoff_state(season)
+            has_consolation = bool(round_games(state[CONSOLATION], round_index))
+            return playoff_week_label(state["plan"], round_index, has_consolation)
+        except Exception as e:
+            print(f"[voltball] couldn't build playoff round label (non-fatal): {e}")
+            return playoff_week_label(plan_for_count(len(get_standings(season["id"]))), round_index)
+
+    def _playoff_match_label(self, season: dict, week: int, team_id: str) -> str | None:
+        """Kickoff/recap title prefix for one playoff game, or None to use the default."""
+        try:
+            state = get_playoff_state(season)
+            bracket, _seed = state["seeds"].get(team_id, (TITLE, None))
+            return playoff_match_label(bracket, state["plan"], week - season["week_count"] - 1)
+        except Exception as e:
+            print(f"[voltball] couldn't label playoff match (non-fatal): {e}")
+            return None
+
     async def _finalize_season_week(self, season: dict, week: int, week_count: int, is_playoff_week: bool, champion_name: str | None):
         """
         Runs once, whichever pairing happens to be the LAST one to
@@ -1172,45 +1211,31 @@ class VoltballCog(commands.Cog):
         """
         db = get_supabase()
 
-        if not is_playoff_week:
+        # Season 2 playoffs: a championship bracket plus a consolation
+        # bracket, sized to the league (voltball_playoffs.plan_for_count).
+        # Each round's games are rebuilt from the final regular-season
+        # standings plus the playoff results so far, then saved as that
+        # week's schedule rows.
+        if not is_playoff_week and week + 1 <= week_count:
             new_week = week + 1
-            if new_week > week_count:
-                standings_rows = get_standings(season["id"])
-                if len(standings_rows) < 4:
-                    new_status = "complete"
-                    print(f"[voltball] Season {season['id']}: regular season ended with only {len(standings_rows)} team(s) — skipping playoffs (need 4), marking complete.")
-                else:
-                    seed = [r["team_id"] for r in standings_rows[:4]]
-                    save_playoff_round(season["id"], new_week, [(seed[0], seed[3]), (seed[1], seed[2])])  # 1v4, 2v3
-                    new_status = "playoffs"
-            else:
-                new_status = "active"
-        elif week == week_count + 1:
-            winners = get_playoff_round_winners(season["id"], week)
-            new_week = week_count + 2
-            new_status = "playoffs"
-            if len(winners) == 2:
-                save_playoff_round(season["id"], new_week, [(winners[0], winners[1])])
-            else:
-                print(f"[voltball] Season {season['id']}: expected 2 semifinal winners, got {len(winners)} — not generating a championship pairing. Needs manual review.")
+            new_status = "active"
         else:
             new_week = week + 1
-            new_status = "complete"
-
-        if new_status == "complete" and not champion_name:
-            champ_match = (
-                db.table("voltball_matches")
-                .select("winner_team_id")
-                .eq("season_id", season["id"])
-                .eq("week_number", week)
-                .eq("is_playoff", True)
-                .execute()
-                .data
-            )
-            if champ_match:
-                champ_team = get_team_by_id(champ_match[0]["winner_team_id"])
-                if champ_team:
-                    champion_name = champ_team["team_name"]
+            state = get_playoff_state(season, last_done_week=week)
+            plan = state["plan"]
+            next_round = new_week - week_count - 1  # 0 = first playoff round
+            if plan["rounds"] == 0:
+                new_status = "complete"
+                print(f"[voltball] Season {season['id']}: regular season ended with too few teams for playoffs (need 4), marking complete.")
+            elif next_round >= plan["rounds"]:
+                new_status = "complete"
+            else:
+                games = round_games(state[TITLE], next_round) + round_games(state[CONSOLATION], next_round)
+                new_status = "playoffs"
+                if games:
+                    save_playoff_round(season["id"], new_week, games)
+                else:
+                    print(f"[voltball] Season {season['id']}: playoff round {next_round + 1} has no games to schedule — needs manual review.")
 
         db.table("voltball_seasons").update({"current_week": new_week, "status": new_status}).eq("id", season["id"]).execute()
 
@@ -1259,7 +1284,7 @@ class VoltballCog(commands.Cog):
 
         for match in due:
             try:
-                season_row = db.table("voltball_seasons").select("guild_id").eq("id", match["season_id"]).execute().data
+                season_row = db.table("voltball_seasons").select("*").eq("id", match["season_id"]).execute().data
                 if not season_row:
                     continue
                 config = get_guild_config(season_row[0]["guild_id"])
@@ -1283,6 +1308,7 @@ class VoltballCog(commands.Cog):
                     team_a_row["team_name"], team_b_row["team_name"],
                     match["week_number"], match["is_playoff"], link,
                     condition=match_condition,
+                    playoff_label=self._playoff_match_label(season_row[0], match["week_number"], match["team_a_id"]) if match["is_playoff"] else None,
                 )
                 # Tag both coaches so they actually see their kickoff go
                 # live -- CPU teams (is_cpu, no owner_discord_id) are
@@ -1363,7 +1389,12 @@ class VoltballCog(commands.Cog):
                 # shared `finally` below) so a crash between this call and
                 # the rest of the loop can't double-apply the same result
                 # to a team's win/loss and PF/PA on the next poll.
-                if not match.get("standings_applied_at"):
+                if not match.get("standings_applied_at") and match.get("is_playoff"):
+                    # Playoff and consolation games don't count toward
+                    # standings, so the final regular-season table (and
+                    # the seeds built from it) stays fixed.
+                    db.table("voltball_matches").update({"standings_applied_at": now_iso}).eq("id", match["id"]).execute()
+                elif not match.get("standings_applied_at"):
                     winner_id = match["winner_team_id"]
                     loser_id = match["team_b_id"] if winner_id == match["team_a_id"] else match["team_a_id"]
                     update_standings_after_match(
@@ -1442,6 +1473,7 @@ class VoltballCog(commands.Cog):
                     recap, team_a_row["team_name"], team_b_row["team_name"],
                     match["team_a_score"], match["team_b_score"],
                     match["week_number"], match["is_playoff"], link,
+                    playoff_label=self._playoff_match_label(season_row, match["week_number"], match["team_a_id"]) if match["is_playoff"] else None,
                 )
                 # Same tagging as the kickoff post above -- coaches get
                 # pinged again when their result actually lands.
@@ -1497,20 +1529,33 @@ class VoltballCog(commands.Cog):
         if not force and full_season.get("last_standings_posted_week") == week:
             return False
 
-        if full_season["status"] == "complete":
-            champ_match = (
-                db.table("voltball_matches")
-                .select("winner_team_id")
-                .eq("season_id", season_id)
-                .eq("is_playoff", True)
-                .eq("week_number", week)
-                .execute()
-                .data
-            )
-            if champ_match:
-                champ_team = get_team_by_id(champ_match[0]["winner_team_id"])
-                if champ_team:
-                    await channel.send(embed=build_champion_embed(full_season, champ_team["team_name"]))
+        is_playoff_week = week > full_season["week_count"]
+        if is_playoff_week:
+            # Playoff games don't change the standings, so a playoff week
+            # gets a bracket update instead of the same table again, and
+            # the final week gets both champions plus the final table.
+            state = get_playoff_state(full_season, last_done_week=week)
+            plan = state["plan"]
+            round_index = week - full_season["week_count"] - 1
+            teams_by_id = {t["id"]: t for t in get_teams_for_season(season_id)}
+            name_of = lambda tid: (teams_by_id.get(tid) or {}).get("team_name", "Unknown Team")
+            if full_season["status"] == "complete":
+                title_champ = bracket_champion(state[TITLE])
+                if title_champ:
+                    await channel.send(embed=build_champion_embed(full_season, name_of(title_champ)))
+                consolation_champ = bracket_champion(state[CONSOLATION])
+                if consolation_champ:
+                    await channel.send(embed=build_consolation_champion_embed(full_season, name_of(consolation_champ)))
+            else:
+                await channel.send(embed=build_bracket_update_embed(
+                    full_season,
+                    playoff_week_label(plan, round_index, bool(round_games(state[CONSOLATION], round_index))),
+                    _bracket_round_lines(state[TITLE], round_index, name_of),
+                    _bracket_round_lines(state[CONSOLATION], round_index, name_of),
+                    f"{SITE_BASE_URL}bracket.html",
+                ))
+                db.table("voltball_seasons").update({"last_standings_posted_week": week}).eq("id", season_id).execute()
+                return True
         standings_rows = get_standings(season_id)
         await channel.send(embed=build_standings_embed(full_season, standings_rows))
         db.table("voltball_seasons").update({"last_standings_posted_week": week}).eq("id", season_id).execute()
