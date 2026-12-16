@@ -163,6 +163,7 @@ SEGMENTS: dict[str, dict] = {
     "headlines":       {"label": "HEADLINES",         "emoji": "📰", "accent": (90, 190, 255)},
     "chain_report":    {"label": "CHAIN LIGHTNING",   "emoji": "⛓️", "accent": (140, 170, 255)},
     "voltball_scores": {"label": "VOLTBALL SCORES",   "emoji": "🏈", "accent": (255, 150, 60)},
+    "power_rankings":  {"label": "VOLTBALL POWER RANKINGS", "emoji": "📊", "accent": (255, 150, 60)},
     "office_gossip":   {"label": "OFFICE GOSSIP",     "emoji": "☕", "accent": (230, 130, 210)},
     "hall_of_records": {"label": "HALL OF RECORDS",   "emoji": "📜", "accent": (200, 200, 220)},
     "breaking":        {"label": "BREAKING NEWS",     "emoji": "🚨", "accent": (255, 70, 70)},

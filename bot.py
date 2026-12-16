@@ -38,6 +38,7 @@ from spark_admin import SparkAdminCog
 from spark_jobs  import SparkJobsCog
 from spark_office import SparkOfficeCog
 from voltball_cog import VoltballCog
+from voltball_reminders import VoltballRemindersCog
 from market_sync import MarketSyncCog
 
 # Count every request to AlgoNode/Nodely by caller (diagnostic; see algo_call_audit.py)
@@ -4146,6 +4147,7 @@ async def on_ready():
     print("⚡ Spark admin cog loaded")
 
     await bot.add_cog(VoltballCog(bot))
+    await bot.add_cog(VoltballRemindersCog(bot))
     print("⚡ Voltball cog loaded")
 
     await bot.add_cog(MarketSyncCog(bot))
