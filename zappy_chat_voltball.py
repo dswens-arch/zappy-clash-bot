@@ -19,10 +19,12 @@ allocation, never a wallet lookup.
 from __future__ import annotations
 
 import itertools
+import random
 import re
 import time
 from typing import Optional
 
+import voltball_drills as D
 import voltball_engine as E
 
 N_SIMS = 1500
@@ -35,9 +37,14 @@ CACHE_TTL = 120
 KEYWORDS = re.compile(
     r"voltball|volt ball|lineup|line up|formation|tempo|striker|surge back|conductor|"
     r"\bguard\b|\bqb\b|quarterback|playoff|matchup|match up|my coach|coach|\bhero\b|"
-    r"this week|opponent|standings|cheat win|how do i win|how can i win|face\b",
+    r"this week|opponent|standings|cheat win|how do i win|how can i win|face\b|\bdrills?\b|practice",
     re.I,
 )
+# Practice day questions get per-drill simulations and a "Lock in" button.
+DRILL_WORDS = re.compile(r"\bdrills?\b|practice", re.I)
+DRILL_SIMS = 500
+SUGGESTION_TTL = 300
+_drill_suggestions: dict = {}   # (guild_id, user_id) -> (monotonic ts, drill key)
 
 _cache: dict = {"ts": 0.0, "season": None, "teams": []}
 
@@ -55,8 +62,99 @@ def rules_text() -> str:
         "same average strength, but higher tempo means bigger random swings (good for underdogs, risky for favorites). "
         "The formations are tuned to be near 50/50 against each other, so who fills each slot and the coach matter most. "
         "Random events (lightning strikes, trick plays, interceptions) add luck every quarter. "
-        f"Coach signature plays: {sigs}. A team that never submits a lineup is auto-fielded with a big penalty."
+        f"Coach signature plays: {sigs}. A team that never submits a lineup is auto-fielded with a big penalty. "
+        + drill_rules_text()
     )
+
+
+def drill_rules_text() -> str:
+    drills = "; ".join(f"{D.DRILLS[k]['name']} ({D.DRILLS[k]['summary'].rstrip('.')}; {D.DRILLS[k]['best_with'].lower()})"
+                       for k in D.ORDER)
+    return ("PRACTICE DAY: every Wednesday at 1 PM Central the bot posts practice day. Each coach can pick ONE drill for "
+            "that week's game, with the Pick my drill button on that post or /voltball_drill, until the week opens on "
+            "Saturday at 9 AM; then it's locked. No pick means no boost and no penalty. Each drill is worth roughly "
+            f"2-4 points of win rate, more when it matches the formation. Drills: {drills}.")
+
+
+def pop_drill_suggestion(guild_id, user_id) -> Optional[str]:
+    """The drill this reply recommended (for the Lock in button), once, if fresh."""
+    hit = _drill_suggestions.pop((str(guild_id), str(user_id)), None)
+    if hit and time.monotonic() - hit[0] < SUGGESTION_TTL:
+        return hit[1]
+    return None
+
+
+def _drill_sims(make_a, make_b, condition, n=DRILL_SIMS) -> dict:
+    """Win % for each drill (None = no drill) on the SAME n seeded games, so the
+    differences are the drill, not luck. Re-seeds from OS entropy afterwards."""
+    out = {}
+    try:
+        for key in [None] + D.ORDER:
+            wins = 0
+            for i in range(n):
+                random.seed(7919 * i + 17)
+                a, b = make_a(), make_b()
+                a.drill = key
+                wins += E.resolve_match(a, b, condition=condition)["winner"] == "A"
+            out[key] = round(100 * wins / n, 1)
+    finally:
+        random.seed()
+    return out
+
+
+def drill_advice(guild_id, asker_id, season: dict, week: int, mine_row: dict, mine, opp, opp_row: Optional[dict],
+                 opp_last) -> list[str]:
+    """Per-drill simulations for the asker's Sunday game, plus their pick status."""
+    from voltball_conditions import condition_for_week
+    from voltball_practice import get_week_picks
+    from voltball_schedule import week_is_open
+    lines = []
+    picks = get_week_picks(season["id"], week)
+    locked = week_is_open(season["id"], week)
+    current = picks.get(mine_row["id"])
+    lines.append(f"The asker's drill pick for week {week}: {D.drill_label(current)}. "
+                 + ("Picks are LOCKED for this week (the week has opened)." if locked
+                    else "Picks are open until Saturday 9 AM Central; they can change it until then."))
+    if not opp_row:
+        lines.append("The asker has no game this week (bye), so no drill applies.")
+        return lines
+    cond = condition_for_week(season["id"], week)
+
+    if mine:
+        make_mine = lambda: _rename(mine.team(), "A")
+        mine_note = "their submitted lineup"
+    else:
+        pool = _roster_pool(mine_row, season["id"], week)
+        if len(pool) < E.ROSTER_SIZE:
+            lines.append("Drill simulation unavailable: no submitted lineup and fewer than 8 eligible Zappies on file.")
+            return lines
+        best = optimise_lineup(pool, "BALANCED")
+        hero = mine_row.get("hero_type")
+        make_mine = lambda: E.Team(name="A", coach_hero_type=hero, formation="BALANCED",
+                                   assignments={p: list(best[p]) for p in E.POSITIONS})
+        mine_note = "their best BALANCED lineup from the whole roster (no lineup submitted yet)"
+    opp_side = opp or opp_last
+    if opp_side:
+        make_opp = lambda: _rename(opp_side.team(), "B")
+        opp_note = "the opponent's submitted lineup" if opp else "the opponent's lineup from last week (nothing submitted yet)"
+    else:
+        make_opp = lambda: _rename(make_mine(), "B")
+        opp_note = "a mirror of their own lineup (no opponent lineup to go on, e.g. a CPU team)"
+
+    sims = _drill_sims(make_mine, make_opp, cond)
+    base = sims[None]
+    parts = [f"{D.DRILLS[k]['name']} {sims[k]}%" for k in D.ORDER if k != "conditioning"]
+    lines.append(f"DRILL SIMULATION ({DRILL_SIMS} identical seeded games each, Sunday's condition {cond['name']}), "
+                 f"{mine_note} vs {opp_note}: no drill {base}%; " + "; ".join(parts)
+                 + ". Conditioning doesn't change the score; it halves their injury chance for the game.")
+    scoring = [k for k in D.ORDER if k != "conditioning"]
+    best_key = max(scoring, key=lambda k: sims[k])
+    lines.append(f"Best drill by simulation: {D.DRILLS[best_key]['name']} ({sims[best_key]}% vs {base}% with no drill). "
+                 "Gaps under about 1 point are within noise. A Lock in button for that drill appears under your reply "
+                 "when picks are open, so you can tell them they can tap it.")
+    if not locked:
+        _drill_suggestions[(str(guild_id), str(asker_id))] = (time.monotonic(), best_key)
+    return lines
 
 
 def _load_season_and_teams(guild_id: str):
@@ -414,6 +512,18 @@ def build_voltball_block(guild_id: str, asker_id: int, mentioned_ids: list[int],
         out.append(f"SIMULATION of the real engine, {N_SIMS} matches, submitted lineups: asker's team wins {res['win']}% "
                    f"(average score {res['avg_a']} to {res['avg_b']}). Luck matters, so even a big favorite can lose.")
         out.append("What-ifs with the asker's same 8 Zappies against the opponent's actual lineup:\n" + "\n".join(_what_ifs(mine, opp)))
+    if mine_row and DRILL_WORDS.search(question):
+        try:
+            opp_last = None
+            if opp_row and not opp and not opp_row.get("is_cpu") and week > 1:
+                lu = get_lineup(opp_row["id"], week - 1)
+                if lu:
+                    ids = [e["asset_id"] if isinstance(e, dict) else e for v in lu["assignments"].values() for e in v]
+                    s_ = Side(opp_row, lu, _stats_for(season["id"], ids))
+                    opp_last = s_ if s_.complete() else None
+            out.extend(drill_advice(guild_id, asker_id, season, week, mine_row, mine, opp, opp_row, opp_last))
+        except Exception as e:
+            print(f"[zappy_chat_voltball] drill advice failed: {e}")
     if mine_row:
         try:
             out.extend(roster_advice(mine_row, mine, opp, season["id"], week))

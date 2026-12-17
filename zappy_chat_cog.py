@@ -642,12 +642,25 @@ class ZappyChatCog(commands.Cog):
                 except Exception as e:
                     print(f"[zappy_chat] voltball block failed: {e}")
                 reply = await self.ask(profile, question, context, others, facts, voltball)
-            if reply is None:
+            fell_back = reply is None
+            if fell_back:
                 self._fallback_i += 1
                 reply = FALLBACKS[self._fallback_i % len(FALLBACKS)]
             else:
                 self._charge(m.author.id)             # only successful answers use quota
-            await m.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            view = None
+            try:   # practice day: a "Lock in <drill>" button under drill advice
+                from zappy_chat_voltball import pop_drill_suggestion
+                drill = pop_drill_suggestion(m.guild.id, m.author.id)   # always pop, so it can't go stale
+                if drill and not fell_back:
+                    from voltball_practice import lock_in_view
+                    view = lock_in_view(m.author.id, drill)
+            except Exception as e:
+                print(f"[zappy_chat] drill button failed: {e}")
+            if view:
+                await m.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none(), view=view)
+            else:
+                await m.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         except Exception as e:
             print(f"[zappy_chat] on_message error: {e}")
 

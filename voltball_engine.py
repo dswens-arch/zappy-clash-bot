@@ -72,6 +72,8 @@ import random
 from dataclasses import dataclass, field
 from typing import Optional
 
+import voltball_drills
+
 # ─────────────────────────────────────────────
 # Core formula constants — tuned via grid search
 # (see voltball_tune.py) to keep all 3 formations
@@ -415,6 +417,7 @@ class Team:
     assignments:     dict                          # {"QB": [ZappyPlayer], "Striker": [...], "Mid": [...], "Guard": [...]}
     tempo:           float = TEMPO_DEFAULT          # 1.0 (Controlled) - 10.0 (Aggressive)
     is_cpu:          bool = False                   # CPU teams skip injury rolls -- see roll_injuries()
+    drill:           Optional[str] = None           # practice day drill key (voltball_drills.DRILLS), None = no drill = today's math exactly
 
     # Match-state (not set at construction)
     momentum_multiplier: float = field(default=1.0, init=False)
@@ -491,6 +494,11 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
             if k.endswith("_CHANCE") and k != "INJURY_CHANCE":
                 consts[k] = min(1.0, consts[k] * em)
     pm = cond.get("position_mult", {})
+    # Practice day drills (voltball_drills): this team's own drill scales
+    # its own components; the DEFENDING team's Tackling drill scales the
+    # defense it applies. No drill = every multiplier 1.0 = old math.
+    own_dm = voltball_drills.effects(offense_team.drill).get("position_mult", {})
+    opp_dm = voltball_drills.effects(defense_team.drill).get("position_mult", {})
 
     striker_pool = offense_team.pool("Striker", "VLT")
     mid_pool     = offense_team.pool("Mid", "SPK")
@@ -507,8 +515,8 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
                           + striker_secondary_pool * OFFENSE_WEIGHT_SECONDARY)
     mid_component     = (mid_pool * PLAYMAKING_WEIGHT_PRIMARY
                           + mid_secondary_pool * PLAYMAKING_WEIGHT_SECONDARY)
-    striker_component *= pm.get("Striker", 1.0)
-    mid_component     *= pm.get("Mid", 1.0)
+    striker_component *= pm.get("Striker", 1.0) * own_dm.get("Striker", 1.0)
+    mid_component     *= pm.get("Mid", 1.0) * own_dm.get("Mid", 1.0)
 
     if events_denied:
         log.append(f"  🐊 **DEATH ROLL** — {defense_team.name}'s defense stuffs {offense_team.name} before the play even develops!")
@@ -543,14 +551,14 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
 
     # ── Guard events ── (not subject to events_denied — that only covers the offense_team's own attacking events above)
     shutdown = (not events_denied) and random.random() < consts["GUARD_SHUTDOWN_CHANCE"]
-    defense_reduction = 0.0 if shutdown else min(opp_guard_pool * pm.get("Guard", 1.0) * DEFENSE_RATE * cond.get("defense_mult", 1.0), DEFENSE_CAP)
+    defense_reduction = 0.0 if shutdown else min(opp_guard_pool * pm.get("Guard", 1.0) * opp_dm.get("Guard", 1.0) * DEFENSE_RATE * cond.get("defense_mult", 1.0), DEFENSE_CAP)
     if shutdown:
         log.append(f"  🛑 **SHUTDOWN** — {offense_team.name} blows right past {defense_team.name}'s defense, untouched!")
         events.append({"quarter": quarter_num, "kind": "shutdown", "icon": "🛑", "team": team_key,
                         "text": f"{offense_team.name} blows right past {defense_team.name}'s defense, untouched.", "delta": None})
 
     turnover_bonus = (own_guard_pool * TURNOVER_RATE_PRIMARY
-                       + own_guard_secondary_pool * TURNOVER_RATE_SECONDARY) * pm.get("Guard", 1.0)
+                       + own_guard_secondary_pool * TURNOVER_RATE_SECONDARY) * pm.get("Guard", 1.0) * own_dm.get("Guard", 1.0)
     if not events_denied and random.random() < consts["GUARD_INTERCEPTION_CHANCE"]:
         extra = own_guard_pool * consts["GUARD_INTERCEPTION_RATE"]
         turnover_bonus += extra
@@ -572,6 +580,8 @@ def _base_quarter(quarter_num: int, offense_team: "Team", defense_team: "Team",
             quarter_voltage *= late["aggressive_mult"]
         elif offense_team.tempo <= late["controlled_at"]:
             quarter_voltage *= late["controlled_mult"]
+    if quarter_num == QUARTERS:
+        quarter_voltage *= voltball_drills.effects(offense_team.drill).get("final_quarter", 1.0)
 
     if offense_team.auto_lineup_penalty:
         quarter_voltage *= NO_LINEUP_PENALTY
@@ -654,6 +664,7 @@ def _apply_signature(quarter_num: int, team: "Team", opponent: "Team",
             # match-day condition (Rain / Fast Turf change it).
             cond = (condition or {}).get("effects") or {}
             reduction = min(opp_guard_pool * cond.get("position_mult", {}).get("Guard", 1.0)
+                            * voltball_drills.effects(opponent.drill).get("position_mult", {}).get("Guard", 1.0)
                             * DEFENSE_RATE * cond.get("defense_mult", 1.0), DEFENSE_CAP)
             refund = base_offense * reduction
             if refund > 0:
@@ -743,12 +754,13 @@ def roll_injuries(team: "Team") -> list["ZappyPlayer"]:
     if team.is_cpu:
         return []
     consts = _tempo_event_constants(team.tempo)
+    chance = consts["INJURY_CHANCE"] * voltball_drills.effects(team.drill).get("injury_mult", 1.0)  # Conditioning drill
     injured = []
     for players in team.assignments.values():
         for z in players:
             if z.is_fill_in:
                 continue  # fill-ins aren't the coach's Zappies -- nothing for an injury to attach to
-            if random.random() < consts["INJURY_CHANCE"]:
+            if random.random() < chance:
                 injured.append(z)
     return injured
 
@@ -792,6 +804,15 @@ def resolve_match(team_a: Team, team_b: Team, condition: Optional[dict] = None) 
         log.insert(1, f"{condition['emoji']} **MATCH-DAY CONDITION** — {cond_text}")
         events.append({"quarter": 1, "kind": "condition", "icon": condition["emoji"], "team": None,
                         "text": cond_text, "delta": None})
+
+    # Practice day drills: one pre-game line per team that drilled.
+    for key, team in (("a", team_a), ("b", team_b)):
+        drill = voltball_drills.get_drill(team.drill)
+        if drill:
+            text = f"{team.name} put in {drill['name']} work at practice: {drill['summary']}"
+            log.insert(len(log) - 1, f"{drill['emoji']} **PRACTICE** — {text}")
+            events.append({"quarter": 1, "kind": "practice", "icon": drill["emoji"], "team": key,
+                            "text": text, "delta": None})
 
     score_a, score_b = 0.0, 0.0
     quarter_breakdown = []
@@ -984,6 +1005,8 @@ def resolve_match(team_a: Team, team_b: Team, condition: Optional[dict] = None) 
         "log": log,
         "log_text": "\n".join(log),
         "condition": (condition or {}).get("key", "clear"),
+        "drill_a": team_a.drill if voltball_drills.get_drill(team_a.drill) else None,
+        "drill_b": team_b.drill if voltball_drills.get_drill(team_b.drill) else None,
     }
 
 
