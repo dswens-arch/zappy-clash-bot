@@ -187,6 +187,9 @@ def _lineup_snapshot(team) -> dict:
         # How many random fill-ins played (coach held fewer than 8
         # playable Zappies). 0 for a normal team.
         "fill_in_count": getattr(team, "fill_in_count", 0),
+        # Practice day drill key (voltball_drills.py) or None. The site's
+        # Results page shows it on the match card.
+        "drill": getattr(team, "drill", None),
     }
 
 
@@ -910,6 +913,14 @@ class VoltballCog(commands.Cog):
                 except Exception as e:
                     print(f"[voltball] Week {week}: couldn't build playoff seeds for the preview (non-fatal): {e}")
             preview_embed = build_matchup_preview_embed(season, week, pairings, team_lookup, match_time_labels, standings_lookup=standings_lookup, round_label=round_label, condition=condition, bracket_lookup=bracket_lookup)
+            # Practice day: picks lock now that the week is open, so list them.
+            try:
+                from voltball_practice import practice_field
+                field = practice_field(season["id"], week, pairings, team_lookup)
+                if field:
+                    preview_embed.add_field(name="🏈 Practice day drills", value=field, inline=False)
+            except Exception as e:
+                print(f"[voltball] Week {week}: couldn't add practice drills to the preview (non-fatal): {e}")
             # @everyone -- this post is the only heads-up coaches get
             # that this week's real kickoff times exist before those
             # times start passing (lineups lock per-match now, not all
@@ -1052,6 +1063,17 @@ class VoltballCog(commands.Cog):
             # same for every match that week, and the site's
             # conditions.js computes the identical answer.
             condition = condition_for_week(season["id"], week)
+
+            # Practice day drills (voltball_practice.py), picked midweek and
+            # locked when the week opened. CPU teams never drill. If the
+            # table is missing, get_week_picks returns {} = no drills.
+            from voltball_practice import get_week_picks
+            picks = get_week_picks(season["id"], week)
+            if not team_a_row.get("is_cpu"):
+                team_a.drill = picks.get(team_a_row["id"])
+            if not team_b_row.get("is_cpu"):
+                team_b.drill = picks.get(team_b_row["id"])
+
             result = resolve_match(team_a, team_b, condition=condition)
             recap = build_recap(result, team_a, team_b)
             recap["condition"] = condition["key"]
