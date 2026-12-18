@@ -38,6 +38,7 @@ HERO_ASSET_IDS = {
     3672860859: "Alien",
     3684236824: "Bat",
     3686974146: "Bison",
+    3817139074: "Tree",   # custom Hero, placeholder name
 }
 
 COLLAB_ASSET_IDS = {
@@ -59,6 +60,7 @@ HERO_IMAGES = {
     "Alien":      "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Alien.jpg",
     "Bat":        "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Bat.jpg",
     "Bison":      "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Bison.jpg",
+    "Tree":       "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Tree.jpg",
 }
 
 COLLAB_IMAGES = {

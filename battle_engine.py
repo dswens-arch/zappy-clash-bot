@@ -47,6 +47,7 @@ class Fighter:
     crit_multiplier: float = field(default=CRIT_MULTIPLIER, init=False)
     ability_used:    dict  = field(default_factory=dict, init=False)  # keyed by ability name -> bool, since a fighter can have 2 abilities now
     survived_zero:   bool  = field(default=False, init=False)   # Nine Lives tracker
+    nine_lives_blocked: bool = field(default=False, init=False)  # Tree Hero Cat Up a Tree: Nine Lives / Mini Nine Lives can't save this fighter
     iron_shell_used:    bool  = field(default=False, init=False)   # Iron Shell one-time shield tracker
     skip_next_attack:   bool  = field(default=False, init=False)   # Royal Decree weakened-attack flag
     shield_active:      bool  = field(default=False, init=False)   # Divine Shield block flag
@@ -198,6 +199,22 @@ def _resolve_chance_once(fighter: Fighter, ability_name: str, chance: float) -> 
     return fighter.chance_once_fire_round[ability_name]
 
 
+# Triggers that stay eligible every round they apply to, instead of being
+# spent the first time they fire (and that Null only cancels for that round).
+REPEATING_TRIGGERS = ("every", "rounds_2_3")
+
+# Tree Hero: Cat Up a Tree's chance to stop Nine Lives / Mini Nine Lives.
+CAT_UP_A_TREE_CHANCE = 0.50
+# Tree Hero: Spring Growth heal at the start of each round.
+SPRING_GROWTH_HEAL = {2: 25, 3: 50}
+
+
+def _has_nine_lives(fighter: Fighter) -> bool:
+    """True if fighter carries Nine Lives (Cat Hero) or Mini Nine Lives (Cat Hat companion)."""
+    return any(isinstance(a, dict) and a.get("name") in ("Nine Lives", "Mini Nine Lives")
+               for a in fighter.abilities)
+
+
 def apply_ability(fighter: Fighter, opponent: Fighter, round_num: int, ability: dict) -> tuple[bool, str]:
     """
     Try to trigger ONE specific ability belonging to fighter (fighter may have
@@ -234,12 +251,16 @@ def apply_ability(fighter: Fighter, opponent: Fighter, round_num: int, ability: 
         should_trigger = True   # Independent roll every round (Eyes, Cables, Banana Peel, Rubber Ducky)
     elif trigger == "chance_once" and round_num == _resolve_chance_once(fighter, ability_name, chance):
         should_trigger = True   # Resolved once at battle start, fires on that one round if the roll hit (mini-hero heads)
+    elif trigger == "vs_nine_lives" and round_num == 1 and _has_nine_lives(opponent):
+        should_trigger = True   # Round 1, only against a Cat (Nine Lives or Mini Nine Lives)
+    elif trigger == "rounds_2_3" and round_num in (2, 3):
+        should_trigger = True   # Start of rounds 2 and 3 (Spring Growth)
 
     if not should_trigger:
         return False, ""
 
-    if trigger != "every":
-        fighter.ability_used[ability_name] = True   # "every" abilities must remain eligible to fire every round
+    if trigger not in REPEATING_TRIGGERS:
+        fighter.ability_used[ability_name] = True   # repeating abilities must remain eligible to fire every round they apply to
     name = ability["name"]
     desc = ability["desc"]
 
@@ -354,6 +375,24 @@ def apply_ability(fighter: Fighter, opponent: Fighter, round_num: int, ability: 
     elif name == "Mini Nine Lives":
         fighter.survived_zero = True
         return True, f"🐱 **MINI NINE LIVES!** {fighter.display_name} has one more life in reserve."
+
+    elif name == "Cat Up a Tree":
+        # Rolled once per battle (round 1 only, and only against a Cat). The
+        # block itself is enforced in resolve_battle()'s Nine Lives check, so it
+        # holds whether the Cat's ability fires before or after this one.
+        if random.random() < CAT_UP_A_TREE_CHANCE:
+            opponent.nine_lives_blocked = True
+            return True, f"🌳 **CAT UP A TREE!** {opponent.display_name} climbed up and is stuck in the branches — no extra life this fight!"
+        return True, f"🌳 **CAT UP A TREE** — {opponent.display_name} scrambles back down. Its extra life is still in play."
+
+    elif name == "Spring Growth":
+        heal = SPRING_GROWTH_HEAL.get(round_num, 0)
+        before = fighter.hp
+        fighter.hp = min(STARTING_HP, fighter.hp + heal)
+        gained = fighter.hp - before
+        if gained <= 0:
+            return True, f"🌱 **SPRING GROWTH** — {fighter.display_name} is already in full bloom."
+        return True, f"🌱 **SPRING GROWTH!** {fighter.display_name} grows back — +{gained} HP. (HP: {fighter.hp})"
 
     elif name == "Magic Burst":
         fighter.crit_multiplier = 3.0
@@ -681,7 +720,9 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
                         (trigger == "every" and not attacker.ability_blocked_this_round.get(ability_name, False)) or
                         (trigger == "passive" and not attacker.ability_used.get(ability_name, False)) or
                         (trigger == "random_per_round" and random.random() < chance) or
-                        (trigger == "chance_once" and round_num == _resolve_chance_once(attacker, ability_name, chance))
+                        (trigger == "chance_once" and round_num == _resolve_chance_once(attacker, ability_name, chance)) or
+                        (trigger == "vs_nine_lives" and round_num == 1 and _has_nine_lives(defender)) or
+                        (trigger == "rounds_2_3" and round_num in (2, 3))
                     )
                     if would_fire and defender.spark_type == "null" and defender.spark_tier > 0 and not defender.spark_triggered:
                         cancel_chance = {1: 0.50, 2: 0.75, 3: 1.0}[defender.spark_tier]
@@ -690,8 +731,8 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
                             if spk_bonus:
                                 defender.SPK = min(100, defender.SPK + spk_bonus)
                             defender.spark_triggered = True
-                            if trigger != "every":
-                                attacker.ability_used[ability_name] = True  # Mark used but don't apply effect ("every" abilities stay eligible for future rounds)
+                            if trigger not in REPEATING_TRIGGERS:
+                                attacker.ability_used[ability_name] = True  # Mark used but don't apply effect (repeating abilities stay eligible for future rounds)
                             attacker.ability_blocked_this_round[ability_name] = True  # Also gate passive side-effects handled outside apply_ability() (e.g. Pack Hunt)
                             msg = f"\U0001f311 **NULL** intercepts! {defender.display_name}'s companion cancels {attacker.display_name}'s ability before it fires!"
                             if spk_bonus:
@@ -938,9 +979,12 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
         # Nine Lives check
         for f in [fighter_a, fighter_b]:
             if f.hp <= 0 and f.survived_zero == True and not hasattr(f, '_nine_lives_used'):
-                f.hp = 1
                 f._nine_lives_used = True
-                round_msg.append(f"  😼 **NINE LIVES activates!** {f.display_name} survives on 1 HP!")
+                if f.nine_lives_blocked:
+                    round_msg.append(f"  🌳 **STILL UP THE TREE!** {f.display_name} can't reach its extra life — no save this time!")
+                else:
+                    f.hp = 1
+                    round_msg.append(f"  😼 **NINE LIVES activates!** {f.display_name} survives on 1 HP!")
 
         # Rot Touch poison drain (rounds 2 and 3 only)
         if round_num >= 2:
