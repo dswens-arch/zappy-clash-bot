@@ -206,7 +206,7 @@ REPEATING_TRIGGERS = ("every", "rounds_2_3")
 # Tree Hero: Cat Up a Tree's chance to stop Nine Lives / Mini Nine Lives.
 CAT_UP_A_TREE_CHANCE = 0.50
 # Tree Hero: Spring Growth heal at the start of each round.
-SPRING_GROWTH_HEAL = {2: 25, 3: 50}
+SPRING_GROWTH_HEAL = {2: 35, 3: 60}
 
 
 def _has_nine_lives(fighter: Fighter) -> bool:

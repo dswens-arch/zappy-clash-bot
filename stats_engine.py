@@ -351,7 +351,7 @@ HERO_STATS = {
     # and the image filename (hero_Tree.jpg).
     "Tree":       {"VLT": 78, "INS": 88, "SPK": 74, "abilities": [
         {"name": "Cat Up a Tree", "desc": "Against a Cat, 50% chance that Nine Lives (or the Cat Hat's Mini Nine Lives) can't save it. Cat is stuck in the branches.", "trigger_round": "vs_nine_lives"},
-        {"name": "Spring Growth", "desc": "Heals 25 HP at the start of round 2 and 50 HP at the start of round 3. Give it time. It grows back.", "trigger_round": "rounds_2_3"},
+        {"name": "Spring Growth", "desc": "Heals 35 HP at the start of round 2 and 60 HP at the start of round 3. Give it time. It grows back.", "trigger_round": "rounds_2_3"},
     ]},
 }
 
