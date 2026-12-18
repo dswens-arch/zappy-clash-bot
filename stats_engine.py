@@ -346,6 +346,13 @@ HERO_STATS = {
     "Alien":      {"VLT": 78, "INS": 88, "SPK": 72, "abilities": [{"name": "Abduction", "desc": "30% chance to strike round 1, 70% chance to wait for round 2. Whenever it fires, beams away the opponent's VLT for that round.", "trigger_round": "weighted_1_2"}]},
     "Bat":        {"VLT": 80, "INS": 78, "SPK": 85, "abilities": [{"name": "Echolocation", "desc": "Round 1: 50% chance to strike first, and permanently cuts the opponent's SPK by 20. One-time only.", "trigger_round": 1}]},
     "Bison":      {"VLT": 90, "INS": 80, "SPK": 60, "abilities": [{"name": "Stampede", "desc": "Deals flat bonus damage every round, on top of its normal attack. No conditions, no RNG.", "trigger_round": "every"}]},
+    # Custom Hero from the custom Hero auction. "Tree" is a placeholder key until
+    # the winner picks a name. It is also the display name ("Zappy Hero — Tree")
+    # and the image filename (hero_Tree.jpg).
+    "Tree":       {"VLT": 78, "INS": 88, "SPK": 74, "abilities": [
+        {"name": "Cat Up a Tree", "desc": "Against a Cat, 50% chance that Nine Lives (or the Cat Hat's Mini Nine Lives) can't save it. Cat is stuck in the branches.", "trigger_round": "vs_nine_lives"},
+        {"name": "Spring Growth", "desc": "Heals 35 HP at the start of round 2 and 60 HP at the start of round 3. Give it time. It grows back.", "trigger_round": "rounds_2_3"},
+    ]},
 }
 
 COLLAB_STATS = {
