@@ -394,6 +394,14 @@ HERO_SIGNATURES = {
                "desc": "Beams away the opponent's power when they least expect it.",
                "q1_chance": 0.30, "penalty": 8.0,
                "opp_phrase": "beams away {opp}'s power"},
+
+    # ── Tree (custom Hero, placeholder key -- rename with the rest) ──────
+    # Mirrors its battle ability Spring Growth: nothing early, then a
+    # guaranteed late surge. +3.0 in Q3 and +5.0 in Q4 = 8.0 total, zero
+    # randomness, same budget as Bison's Stampede.
+    "Tree":   {"type": "late_bloom", "label": "Spring Growth (Coach)",
+               "desc": "Quiet early, then grows into the second half.",
+               "per_quarter": {3: 3.0, 4: 5.0}},
 }
 
 
@@ -709,6 +717,13 @@ def _apply_signature(quarter_num: int, team: "Team", opponent: "Team",
         delta = sig["bonus"]
         log.append(f"  🦸 **{label}** — {team.name} stampedes through again (+{round(delta,1)}).")
         return delta, log, "self"
+
+    if sig_type == "late_bloom":
+        delta = sig["per_quarter"].get(quarter_num, 0.0)
+        if delta:
+            log.append(f"  🦸 **{label}** — {team.name} keeps growing (+{round(delta,1)}).")
+            return delta, log, "self"
+        return 0.0, [], None
 
     if sig_type == "q1_debuff":
         if quarter_num == 1 and random.random() < sig["chance"]:
