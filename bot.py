@@ -2380,8 +2380,7 @@ async def _run_expedition_beat(
         if wallet and net_tokens > 0:
             from token_rewards import send_token_reward
             from algo_quota_guard import is_quota_blocked
-            import asyncio
-            if is_quota_blocked():
+            if await asyncio.to_thread(is_quota_blocked):
                 # Don't fire an algod call into a known quota block (it would just
                 # burn more quota and fail silently while we announce "+N tokens").
                 tokens_paused = True
@@ -3240,7 +3239,7 @@ async def quota_warning_watcher():
     """
     try:
         from algo_quota_guard import pop_warning_if_due
-        count = pop_warning_if_due()
+        count = await asyncio.to_thread(pop_warning_if_due)
         if count is None:
             return
 
@@ -4127,8 +4126,20 @@ async def close_and_resolve(channel: discord.TextChannel):
 # Bot events
 # ---------------------------------------------
 
+_startup_done = False
+
+
 @bot.event
 async def on_ready():
+    # on_ready fires again every time Discord makes the bot start a fresh
+    # session (for example after a long freeze). Setup must only run once:
+    # a second pass fails on "Cog named ... already loaded" and on loops that
+    # are already running, which floods the logs.
+    global _startup_done
+    if _startup_done:
+        print(f"⚡ Reconnected to Discord as {bot.user}")
+        return
+    _startup_done = True
     print(f"⚡ Zappy Clash bot online as {bot.user}")
     setup_auction_commands(bot, tree, GUILD_ID)
 
@@ -4198,7 +4209,7 @@ async def on_ready():
     print(f"✅ Slash commands synced to guild {GUILD_ID}")
     await tree.sync()
     print(f"✅ Slash commands synced globally")
-    _load_extra_zappies()
+    await asyncio.to_thread(_load_extra_zappies)
     session_scheduler.start()
     print("⏰ Session scheduler running")
     auction_checker.start()

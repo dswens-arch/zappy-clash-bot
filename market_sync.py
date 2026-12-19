@@ -43,6 +43,7 @@ Migration (run once):
       FOR SELECT USING (true);
 """
 
+import asyncio
 import os
 from datetime import datetime, timezone
 import aiohttp
@@ -106,7 +107,17 @@ class MarketSyncCog(commands.Cog):
             if "asset_id" in l and "price" in l
         ]
 
-        db = get_supabase()
+        def _write_listings():
+            # Runs in a worker thread: these are synchronous Supabase calls and
+            # would otherwise freeze the bot's Discord connection while they wait.
+            db = get_supabase()
+            if rows:
+                db.table("voltball_market_listings").upsert(rows, on_conflict="asset_id").execute()
+                db.table("voltball_market_listings").delete().lt("updated_at", sync_ts).execute()
+            else:
+                # Downbad returned no listings at all: genuinely empty market.
+                db.table("voltball_market_listings").delete().neq("asset_id", -1).execute()
+
         try:
             # Write the fresh rows first, THEN remove anything that wasn't in
             # this sync (sold/delisted). The old order (delete everything, then
@@ -116,12 +127,7 @@ class MarketSyncCog(commands.Cog):
             sync_ts = datetime.now(timezone.utc).isoformat()
             for r in rows:
                 r["updated_at"] = sync_ts
-            if rows:
-                db.table("voltball_market_listings").upsert(rows, on_conflict="asset_id").execute()
-                db.table("voltball_market_listings").delete().lt("updated_at", sync_ts).execute()
-            else:
-                # Downbad returned no listings at all: genuinely empty market.
-                db.table("voltball_market_listings").delete().neq("asset_id", -1).execute()
+            await asyncio.to_thread(_write_listings)
             print(f"[market_sync] Synced {len(rows)} active listings")
         except Exception as e:
             print(f"[market_sync] Failed to write listings to Supabase (cache left unchanged): {e}")

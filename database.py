@@ -11,7 +11,10 @@ import os
 import asyncio
 import time
 from datetime import datetime, timezone, timedelta, time as dt_time
-from supabase import create_client, Client
+import threading
+
+import httpx
+from supabase import create_client, Client, ClientOptions
 
 # Patches postgrest's internal retry logic so transient connection drops
 # (RemoteProtocolError / ConnectionTerminated — "Server disconnected")
@@ -23,12 +26,34 @@ import db_resilience  # noqa: F401
 # ─────────────────────────────────────────────
 # Setup — reads from environment variables
 # ─────────────────────────────────────────────
+# Every database call in the bot is synchronous, and many of them run straight
+# on Discord's event loop. While one waits on Supabase, the bot can't answer
+# Discord's heartbeat, and after about 10 seconds discord.py logs "heartbeat
+# blocked" and the connection can drop. So:
+#   * the read limit stays under that 10 seconds (the library default is 120s,
+#     which froze the bot for minutes when Supabase was slow), and
+#   * one client is shared by the whole process, so calls reuse an open
+#     connection instead of building a new client and TLS handshake every time.
+DB_TIMEOUT = httpx.Timeout(8.0, connect=5.0)
+
+_client: Client | None = None
+_client_lock = threading.Lock()
+
+
 def get_supabase() -> Client:
-    url = os.environ.get("SUPABASE_URL")
-    key = os.environ.get("SUPABASE_KEY")
-    if not url or not key:
-        raise ValueError("SUPABASE_URL and SUPABASE_KEY must be set in .env")
-    return create_client(url, key)
+    global _client
+    if _client is not None:
+        return _client
+    with _client_lock:
+        if _client is None:
+            url = os.environ.get("SUPABASE_URL")
+            key = os.environ.get("SUPABASE_KEY")
+            if not url or not key:
+                raise ValueError("SUPABASE_URL and SUPABASE_KEY must be set in .env")
+            client = create_client(url, key, options=ClientOptions(postgrest_client_timeout=DB_TIMEOUT))
+            client.postgrest  # build the HTTP client now, not racily in two threads later
+            _client = client
+    return _client
 
 
 # ─────────────────────────────────────────────
