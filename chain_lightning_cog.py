@@ -28,6 +28,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import chain_puzzles as puzzles
+import poll_gate
 import gp_accounting
 from algorand_lookup import (
     verify_wallet_owns_zappy, HERO_ASSET_IDS, HERO_IMAGES,
@@ -223,6 +224,8 @@ class ChainLightningCog(commands.Cog):
             return q.execute()
 
         res = await self._run(go)
+        if res.data:
+            poll_gate.wake("chain_bolts")   # a deadline may have changed
         return bool(res.data)
 
     async def _touch(self, user_id: int):
@@ -382,6 +385,7 @@ class ChainLightningCog(commands.Cog):
             "run_id": run["id"], "bolt_no": bolt_no, "targets": targets, "lurkers": lurkers,
             "channel_id": run["channel_id"], "puzzle_type": ptype, "deadline": _iso(deadline),
         }).execute())).data[0]
+        poll_gate.wake("chain_bolts")
 
         embed = self._bolt_embed(run, bolt_no, ptype, targets, deadline, last_zappy, notice)
         try:
@@ -736,8 +740,37 @@ class ChainLightningCog(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def worker(self):
+        gate = poll_gate.gate("chain_bolts")
         try:
-            now = _iso(_now())
+            if asyncio.get_event_loop().time() - self._last_refill > 6 * 3600:
+                self._last_refill = asyncio.get_event_loop().time()
+                if await puzzles.pool_size(self.db) < POOL_LOW_WATER:
+                    n = await puzzles.refill_trivia_pool(self.db, batches=3)
+                    print(f"[chain] trivia pool refill added {n} questions")
+        except Exception as e:
+            print(f"[chain] trivia refill error: {e}")
+
+        now_dt = _now()
+        if not gate.ready(now_dt):
+            return
+        try:
+            # One small read tells us whether any bolt is due and when the
+            # next one will be; the full reads below only run when one is.
+            live = (await self._run(lambda: self.db.table("chain_bolts")
+                    .select("id, status, deadline, pass_deadline")
+                    .in_("status", ["open", "caught"]).execute())).data or []
+            times = [poll_gate.parse_ts(b.get("deadline") if b["status"] == "open" else b.get("pass_deadline"))
+                     for b in live]
+            if not any(t and t < now_dt for t in times):
+                gate.schedule(poll_gate.earliest(times), now_dt)
+                return
+        except Exception as e:
+            wait = gate.failed(now_dt)
+            print(f"[chain] worker error (next try in {int(wait.total_seconds())}s): {e}")
+            return
+
+        try:
+            now = _iso(now_dt)
             expired = (await self._run(lambda: self.db.table("chain_bolts").select("*")
                        .eq("status", "open").lt("deadline", now).execute())).data or []
             for bolt in expired:
@@ -748,14 +781,10 @@ class ChainLightningCog(commands.Cog):
                      .eq("status", "caught").lt("pass_deadline", now).execute())).data or []
             for bolt in stale:
                 await self._auto_pass(bolt)
-
-            if asyncio.get_event_loop().time() - self._last_refill > 6 * 3600:
-                self._last_refill = asyncio.get_event_loop().time()
-                if await puzzles.pool_size(self.db) < POOL_LOW_WATER:
-                    n = await puzzles.refill_trivia_pool(self.db, batches=3)
-                    print(f"[chain] trivia pool refill added {n} questions")
+            gate.wake()   # re-read next tick for the new deadlines
         except Exception as e:
-            print(f"[chain] worker error: {e}")
+            wait = gate.failed(now_dt)
+            print(f"[chain] worker error (next try in {int(wait.total_seconds())}s): {e}")
 
     @worker.before_loop
     async def _before_worker(self):

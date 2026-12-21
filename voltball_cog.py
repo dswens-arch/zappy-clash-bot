@@ -59,6 +59,8 @@ from voltball_playoffs import (
 )
 from voltball_position_fit import get_position_fit, rank_collection_for_position, label_for_held_zappy
 from database import get_supabase, get_wallet
+import poll_gate
+from poll_gate import parse_ts, earliest
 
 # Public site root -- used to build the "Watch Live" / "Watch Replay" links
 # posted to Discord. Update here if the GitHub Pages URL ever changes.
@@ -198,6 +200,9 @@ def _lineup_snapshot(team) -> dict:
 # normally resolve 5 minutes BEFORE kickoff, so by this point it is
 # about 10 minutes overdue.
 WATCHDOG_LATE_SECONDS = 300
+# Safety-net interval for the watchdog's late-match read when the resolver
+# hasn't reported a stuck pairing (see voltball_watchdog).
+LATE_CHECK_IDLE = timedelta(minutes=30)
 
 
 def _get_late_pairings(late_seconds: int) -> list[dict]:
@@ -233,6 +238,19 @@ class VoltballCog(commands.Cog):
         # after a restart a still-late match alerts once more, which is
         # what you'd want anyway.
         self._late_alerted: set[str] = set()
+        # Read gates (see poll_gate.py). The three 20s loops keep their
+        # 20s tick so a due kickoff/recap/resolution still fires on time,
+        # but they only query Supabase when something is due, when this
+        # process changed the rows (wake), every 10 minutes otherwise,
+        # or after a backoff when a read failed.
+        self._resolve_gate = poll_gate.gate("voltball_schedule")
+        self._kickoff_gate = poll_gate.gate("voltball_kickoffs")
+        self._recap_gate = poll_gate.gate("voltball_recaps")
+        # Pairings the last resolve poll found due but couldn't resolve;
+        # the watchdog only checks for late matches when this is non-zero
+        # (or every LATE_CHECK_IDLE as a safety net).
+        self._unresolved_due = 0
+        self._last_late_check: datetime | None = None
         self.voltball_watchdog.start()
 
     def cog_unload(self):
@@ -963,17 +981,45 @@ class VoltballCog(commands.Cog):
         # loop (see open_ready_weeks). Anything that fails here stays
         # unresolved and is retried on the next 20s poll; the watchdog
         # alerts if it's still stuck after kickoff.
-        try:
-            cutoff = (datetime.now(timezone.utc) + timedelta(seconds=PLAYBACK_KICKOFF_DELAY_SECONDS)).isoformat()
-            due = await asyncio.to_thread(get_due_pairings, cutoff)
-        except Exception as e:
-            print(f"[voltball] resolve_ready_matches: poll failed, retrying in 20s: {e!r}")
+        now = datetime.now(timezone.utc)
+        if not self._resolve_gate.ready(now):
             return
+        lead = timedelta(seconds=PLAYBACK_KICKOFF_DELAY_SECONDS)
+        try:
+            # One read covers what's due now AND the next MAX_IDLE, so the
+            # gate knows exactly when to look again.
+            rows = await asyncio.to_thread(get_due_pairings, self._resolve_gate.horizon(now + lead).isoformat())
+        except Exception as e:
+            wait = self._resolve_gate.failed(now)
+            print(f"[voltball] resolve_ready_matches: poll failed, retrying in {int(wait.total_seconds())}s: {e!r}")
+            return
+        cutoff = now + lead
+        due = [r for r in rows if (parse_ts(r.get("scheduled_kickoff_at")) or cutoff) <= cutoff]
+        upcoming = earliest(parse_ts(r.get("scheduled_kickoff_at")) - lead for r in rows if r not in due)
+        failed = 0
         for pairing in due:
             try:
                 await self._resolve_one_pairing(pairing)
             except Exception as e:
+                failed += 1
                 print(f"[voltball] resolve_ready_matches: pairing {pairing.get('id')} failed, will retry: {e!r}")
+        # Non-zero while due pairings keep showing up unresolved; the
+        # next poll after a clean batch finds none and resets it.
+        self._unresolved_due = len(due)
+        if due:
+            # New voltball_matches rows carry fresh kickoff/recap times.
+            poll_gate.wake("voltball_kickoffs", "voltball_recaps")
+        if failed:
+            # First retry in 20s like before, then backing off, so a
+            # struggling database isn't hit every 20s for hours.
+            self._resolve_gate.failed(now)
+        elif due:
+            # Look again next tick: confirms the batch resolved (a pairing
+            # can also be left unresolved without an error, e.g. a failed
+            # wallet lookup) and picks up the following kickoff time.
+            self._resolve_gate.wake()
+        else:
+            self._resolve_gate.schedule(upcoming, now)
 
     @resolve_ready_matches.before_loop
     async def before_resolve_ready_matches(self):
@@ -1279,10 +1325,14 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @tasks.loop(seconds=20)
     async def post_ready_kickoffs(self):
+        now = datetime.now(timezone.utc)
+        if not self._kickoff_gate.ready(now):
+            return
         try:
             await self._post_ready_kickoffs_once()
         except Exception as e:
-            print(f"[voltball] post_ready_kickoffs: failed, retrying in 20s: {e!r}")
+            wait = self._kickoff_gate.failed(now)
+            print(f"[voltball] post_ready_kickoffs: failed, retrying in {int(wait.total_seconds())}s: {e!r}")
 
     async def _post_ready_kickoffs_once(self) -> int:
         """Posts every currently-due kickoff. Returns how many it processed, so /voltball_post_pending can report a real count instead of a blind 'done'."""
@@ -1291,18 +1341,24 @@ class VoltballCog(commands.Cog):
 
         # Polling query runs in a worker thread: a slow Supabase response
         # here used to freeze the whole bot (Discord heartbeat included).
+        # Looks MAX_IDLE ahead so the read gate knows when the next one is due.
+        now_dt = parse_ts(now_iso)
+        horizon_iso = self._kickoff_gate.horizon(now_dt).isoformat()
+
         def _fetch_due():
             return (
                 db.table("voltball_matches")
                 .select("*")
                 .is_("kickoff_posted_at", "null")
                 .not_.is_("kickoff_post_at", "null")
-                .lte("kickoff_post_at", now_iso)
+                .lte("kickoff_post_at", horizon_iso)
                 .execute()
                 .data
             ) or []
 
-        due = await asyncio.to_thread(_fetch_due)
+        rows = await asyncio.to_thread(_fetch_due)
+        due = [m for m in rows if (parse_ts(m.get("kickoff_post_at")) or now_dt) <= now_dt]
+        self._kickoff_gate.schedule(earliest(parse_ts(m.get("kickoff_post_at")) for m in rows if m not in due), now_dt)
 
         for match in due:
             try:
@@ -1376,10 +1432,14 @@ class VoltballCog(commands.Cog):
     # ─────────────────────────────────────────────
     @tasks.loop(seconds=20)
     async def post_ready_recaps(self):
+        now = datetime.now(timezone.utc)
+        if not self._recap_gate.ready(now):
+            return
         try:
             await self._post_ready_recaps_once()
         except Exception as e:
-            print(f"[voltball] post_ready_recaps: failed, retrying in 20s: {e!r}")
+            wait = self._recap_gate.failed(now)
+            print(f"[voltball] post_ready_recaps: failed, retrying in {int(wait.total_seconds())}s: {e!r}")
 
     async def _post_ready_recaps_once(self) -> int:
         """Posts every currently-due recap (and standings/champion once a week fully wraps). Returns how many recaps it processed."""
@@ -1388,18 +1448,24 @@ class VoltballCog(commands.Cog):
 
         # Polling query runs in a worker thread: a slow Supabase response
         # here used to freeze the whole bot (Discord heartbeat included).
+        # Looks MAX_IDLE ahead so the read gate knows when the next one is due.
+        now_dt = parse_ts(now_iso)
+        horizon_iso = self._recap_gate.horizon(now_dt).isoformat()
+
         def _fetch_due():
             return (
                 db.table("voltball_matches")
                 .select("*")
                 .is_("recap_posted_at", "null")
                 .not_.is_("recap_post_at", "null")
-                .lte("recap_post_at", now_iso)
+                .lte("recap_post_at", horizon_iso)
                 .execute()
                 .data
             ) or []
 
-        due = await asyncio.to_thread(_fetch_due)
+        rows = await asyncio.to_thread(_fetch_due)
+        due = [m for m in rows if (parse_ts(m.get("recap_post_at")) or now_dt) <= now_dt]
+        self._recap_gate.schedule(earliest(parse_ts(m.get("recap_post_at")) for m in rows if m not in due), now_dt)
 
         for match in due:
             try:
@@ -1620,6 +1686,13 @@ class VoltballCog(commands.Cog):
             print(f"[voltball] watchdog: restarted stopped loop(s): {', '.join(restarted)}")
             await self._send_admin_alert(None, f"⚠️ VoltBall: the bot's {', '.join(restarted)} job had stopped. I restarted it — check the logs for why.")
 
+        # The late-match read only runs when the resolver just failed to
+        # resolve something that was due, or every LATE_CHECK_IDLE as a
+        # safety net -- not every minute when nothing is scheduled.
+        now = datetime.now(timezone.utc)
+        if not self._unresolved_due and self._last_late_check and now - self._last_late_check < LATE_CHECK_IDLE:
+            return
+        self._last_late_check = now
         try:
             late = await asyncio.to_thread(_get_late_pairings, WATCHDOG_LATE_SECONDS)
         except Exception as e:
@@ -1639,7 +1712,7 @@ class VoltballCog(commands.Cog):
                 label = "Playoffs" if pairing.get("is_playoff") else f"Week {pairing['week_number']}"
                 msg = (
                     f"⚠️ VoltBall: **{team_a.get('team_name', '?')} vs {team_b.get('team_name', '?')}** ({label}) was due to kick off at "
-                    f"{_fmt_kickoff_time(pairing['scheduled_kickoff_at'])} and still has no result. The bot keeps retrying it every 20 seconds. "
+                    f"{_fmt_kickoff_time(pairing['scheduled_kickoff_at'])} and still has no result. The bot keeps retrying it. "
                     f"Check the logs, or move it with `/voltball_shift_kickoff`."
                 )
                 print(f"[voltball] watchdog: pairing {pairing['id']} is late with no result.")
@@ -1744,6 +1817,7 @@ class VoltballCog(commands.Cog):
             new_at = _parse(p["scheduled_kickoff_at"]) + delta
             db.table("voltball_schedule").update({"scheduled_kickoff_at": new_at.isoformat()}).eq("id", p["id"]).execute()
             self._late_alerted.discard(p["id"])
+            poll_gate.wake("voltball_schedule", "voltball_reminders")
             a = team_lookup.get(p["team_a_id"], {}).get("team_name", "?")
             b = team_lookup.get(p["team_b_id"], {}).get("team_name", "?")
             moved.append(f"• {a} vs {b}: {_fmt_kickoff_time(p['scheduled_kickoff_at'])} → **{_fmt_kickoff_time(new_at.isoformat())}**")

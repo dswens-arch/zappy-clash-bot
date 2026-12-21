@@ -108,6 +108,8 @@ PROMOTION_CHANNEL_ID = int(os.environ["PROMOTION_CHANNEL_ID"]) if os.environ.get
 HOLDER_CHANNEL_ID    = int(os.environ.get("HOLDER_CHANNEL_ID", "1314066280592052244"))
 
 RESOLVER_INTERVAL_MINUTES = 5
+# Demotion / duel-expiry / orphaned-seat sweeps run every Nth resolver pass.
+HOUSEKEEPING_EVERY_N_PASSES = 3
 
 # Live board — a manual /office-board command always works; this is the
 # "shows up on its own" half. Checked every 30 min, ~6% chance each check,
@@ -1347,10 +1349,16 @@ class SparkOfficeCog(commands.Cog):
                 await self._post_digest(resolved)
 
             await self._process_shift_reminders()
-            await self._process_noshow_demotions()
-            await self._process_coldstreak_demotions()
-            await self._process_expired_duels()
-            await self._process_orphaned_in_duel_seats()
+
+            # The four sweeps below are each a read, every 5 minutes, and
+            # almost always find nothing. Every third pass (15 minutes) is
+            # plenty for demotions, duel expiry and seat clean-up.
+            self._sweep_pass = (getattr(self, "_sweep_pass", -1) + 1) % HOUSEKEEPING_EVERY_N_PASSES
+            if self._sweep_pass == 0:
+                await self._process_noshow_demotions()
+                await self._process_coldstreak_demotions()
+                await self._process_expired_duels()
+                await self._process_orphaned_in_duel_seats()
 
         except Exception as e:
             print(f"[spark_office] resolver error: {e}")
@@ -1449,10 +1457,11 @@ class SparkOfficeCog(commands.Cog):
     @tasks.loop(minutes=OFFICE_EVENT_CHECK_MINUTES)
     async def office_event_check(self):
         try:
+            # Roll first: 98% of checks end here without reading anything.
+            if random.random() >= OFFICE_EVENT_CHANCE:
+                return
             active = await asyncio.to_thread(get_active_office_event)
             if active:
-                return
-            if random.random() >= OFFICE_EVENT_CHANCE:
                 return
             seat_count = await asyncio.to_thread(get_office_seat_count)
             if seat_count == 0:

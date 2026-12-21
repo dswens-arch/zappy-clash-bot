@@ -205,17 +205,27 @@ class BloomCog(commands.Cog):
 
     # ── the week: schedule, morning note, bloom, keepsakes ───────────────────
 
-    @tasks.loop(seconds=60)
+    # Every 5 minutes (was 60s): the schedule only acts at 9am and Sunday
+    # 6pm, so a post can land up to 5 minutes after the hour. One read per
+    # check: the gardens come back whole, and a guild is only re-loaded
+    # (under the lock) when something is actually due.
+    @tasks.loop(minutes=5)
     async def schedule(self):
         try:
             res = await asyncio.to_thread(
-                lambda: self.db.table("bloom_gardens").select("guild_id").execute())
+                lambda: self.db.table("bloom_gardens").select("guild_id, channel_id, data").execute())
         except Exception as e:                  # e.g. table not created yet
             print(f"[bloom] schedule could not read gardens: {e}")
             return
+        now = engine.now_central()
         for item in res.data or []:
             try:
-                await self.tick(item["guild_id"])
+                if not item.get("channel_id") or not item.get("data"):
+                    continue
+                engine.settle(item["data"])
+                if not engine.due(item["data"], now):
+                    continue
+                await self.tick(item["guild_id"], now)
             except Exception as e:
                 print(f"[bloom] schedule error for {item['guild_id']}: {e}")
 

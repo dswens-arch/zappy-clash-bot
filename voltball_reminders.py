@@ -29,6 +29,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from database import get_supabase
+import poll_gate
 from voltball_conditions import condition_for_week, condition_line
 from voltball_cog import _fmt_kickoff_time   # league time, same format as every other post
 from voltball_db import get_guild_config
@@ -101,6 +102,9 @@ class VoltballRemindersCog(commands.Cog):
         self.bot = bot
         self._sent_mem: set[tuple[str, str]] = set()
         self._table_ok = True      # flips off if voltball_lineup_reminders doesn't exist yet
+        # Only read when a reminder window is about to open (see poll_gate.py);
+        # with no active season that's one read every 10 minutes.
+        self._gate = poll_gate.gate("voltball_reminders")
         self.lineup_reminders.start()
 
     def cog_unload(self):
@@ -115,14 +119,21 @@ class VoltballRemindersCog(commands.Cog):
         by_id = {s["id"]: s for s in seasons}
         if not by_id:
             return [], {}
-        hi = (now + REMIND_BEFORE + timedelta(minutes=1)).isoformat()
+        # Looks MAX_IDLE past the reminder window so the read gate knows
+        # when the next window opens.
+        hi = self._gate.horizon(now + REMIND_BEFORE + timedelta(minutes=1)).isoformat()
         rows = (db.table("voltball_schedule").select("*")
                 .in_("season_id", list(by_id))
                 .is_("resolved_at", "null")
                 .not_.is_("scheduled_kickoff_at", "null")
                 .lte("scheduled_kickoff_at", hi)
                 .execute()).data or []
-        return due_pairings(rows, now), by_id
+        due = due_pairings(rows, now)
+        nxt = poll_gate.earliest(
+            k - REMIND_BEFORE for k in (_parse(r.get("scheduled_kickoff_at")) for r in rows)
+            if k and k - now > REMIND_BEFORE)
+        self._next_window = nxt
+        return due, by_id
 
     def _already_sent(self, schedule_id: str, team_id: str) -> bool:
         if (schedule_id, team_id) in self._sent_mem:
@@ -132,6 +143,8 @@ class VoltballRemindersCog(commands.Cog):
         try:
             rows = (get_supabase().table("voltball_lineup_reminders").select("schedule_id")
                     .eq("schedule_id", schedule_id).eq("team_id", team_id).execute()).data or []
+            if rows:
+                self._sent_mem.add((schedule_id, team_id))   # don't re-read it every loop
             return bool(rows)
         except Exception as e:
             print(f"[voltball] reminders: sent-log table unavailable, using memory ({e!r})")
@@ -172,8 +185,11 @@ class VoltballRemindersCog(commands.Cog):
 
     @tasks.loop(seconds=CHECK_EVERY_SECONDS)
     async def lineup_reminders(self):
+        now = datetime.now(timezone.utc)
+        if not self._gate.ready(now):
+            return
         try:
-            now = datetime.now(timezone.utc)
+            self._next_window = None
             due, seasons = await asyncio.to_thread(self._load_due, now)
             for p in due:
                 for side, other in (("team_a_id", "team_b_id"), ("team_b_id", "team_a_id")):
@@ -181,8 +197,18 @@ class VoltballRemindersCog(commands.Cog):
                         await self._remind_one(p, p[side], p[other], seasons.get(p["season_id"]) or {}, now)
                     except Exception as e:
                         print(f"[voltball] reminders: pairing {p.get('id')} {side} failed: {e!r}")
+            # Anyone in an open window not yet settled (sent, has a lineup,
+            # opted out) gets checked again next tick, as before.
+            open_left = any(
+                p.get(side) and (p["id"], p[side]) not in self._sent_mem
+                for p in due for side in ("team_a_id", "team_b_id"))
+            if open_left:
+                self._gate.wake()
+            else:
+                self._gate.schedule(self._next_window, now)
         except Exception as e:
-            print(f"[voltball] reminders loop error: {e!r}")
+            wait = self._gate.failed(now)
+            print(f"[voltball] reminders loop error (next try in {int(wait.total_seconds())}s): {e!r}")
 
     @lineup_reminders.before_loop
     async def _before(self):
@@ -197,9 +223,11 @@ class VoltballRemindersCog(commands.Cog):
         team = await asyncio.to_thread(self._team, team_id)
         owner = team.get("owner_discord_id")
         if not team or team.get("is_cpu") or not owner:
+            self._sent_mem.add((sid, team_id))   # CPU / no coach: never reminded
             return
         week = pairing["week_number"]
         if await asyncio.to_thread(self._has_lineup, team_id, week):
+            self._sent_mem.add((sid, team_id))   # lineup is in: nothing to remind, don't re-read
             return
         if await asyncio.to_thread(self._opted_out, owner):
             self._sent_mem.add((sid, team_id))   # don't re-check every loop
