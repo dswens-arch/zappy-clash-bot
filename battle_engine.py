@@ -48,6 +48,7 @@ class Fighter:
     ability_used:    dict  = field(default_factory=dict, init=False)  # keyed by ability name -> bool, since a fighter can have 2 abilities now
     survived_zero:   bool  = field(default=False, init=False)   # Nine Lives tracker
     nine_lives_blocked: bool = field(default=False, init=False)  # Tree Hero Cat Up a Tree: Nine Lives / Mini Nine Lives can't save this fighter
+    primal_rage_bonus:  int  = field(default=0,     init=False)  # Gorilla Hero Primal Rage: VLT added to the attack just calculated, for the battle log
     iron_shell_used:    bool  = field(default=False, init=False)   # Iron Shell one-time shield tracker
     skip_next_attack:   bool  = field(default=False, init=False)   # Royal Decree weakened-attack flag
     shield_active:      bool  = field(default=False, init=False)   # Divine Shield block flag
@@ -122,7 +123,16 @@ def calculate_damage(attacker: Fighter, defender: Fighter, round_num: int) -> tu
         roll = random.uniform(*attacker.glitch_roll_range)
     else:
         roll = random.uniform(0.8, 1.2)
-    raw_damage = attacker.VLT * roll
+    # Primal Rage (Gorilla): +1 VLT for every 2 HP lost so far, read at the
+    # moment it swings, so a hit taken earlier in the same round already counts.
+    # A Null companion can cancel it for a round that Gorilla starts hurt,
+    # and it adds nothing while Abduction has beamed the VLT away.
+    attacker.primal_rage_bonus = 0
+    if (any(isinstance(a, dict) and a.get("name") == "Primal Rage" for a in attacker.abilities)
+            and not attacker.ability_blocked_this_round.get("Primal Rage", False)
+            and attacker.locked_stat != "VLT"):
+        attacker.primal_rage_bonus = _primal_rage_amount(attacker)
+    raw_damage = (attacker.VLT + attacker.primal_rage_bonus) * roll
     ins_reduction = defender.INS * 0.3   # INS reduces ~30% of damage
     damage = max(1, raw_damage - ins_reduction)
 
@@ -201,12 +211,34 @@ def _resolve_chance_once(fighter: Fighter, ability_name: str, chance: float) -> 
 
 # Triggers that stay eligible every round they apply to, instead of being
 # spent the first time they fire (and that Null only cancels for that round).
-REPEATING_TRIGGERS = ("every", "rounds_2_3")
+REPEATING_TRIGGERS = ("every", "rounds_2_3", "when_hurt")
 
 # Tree Hero: Cat Up a Tree's chance to stop Nine Lives / Mini Nine Lives.
 CAT_UP_A_TREE_CHANCE = 0.50
 # Tree Hero: Spring Growth heal at the start of each round.
 SPRING_GROWTH_HEAL = {2: 35, 3: 60}
+# Gorilla Hero: Primal Rage gives +1 VLT for every this many HP lost, up to the cap.
+PRIMAL_RAGE_HP_PER_VLT = 2
+PRIMAL_RAGE_CAP = 30
+
+
+def _primal_rage_amount(fighter: "Fighter") -> int:
+    """VLT that Primal Rage adds for the HP the fighter has lost so far."""
+    lost = max(0, STARTING_HP - fighter.hp)
+    return min(PRIMAL_RAGE_CAP, lost // PRIMAL_RAGE_HP_PER_VLT)
+
+
+def _announce_primal_rage(attacker: "Fighter", defender: "Fighter", dmg: int, round_msg: list) -> None:
+    """Log line for a hit that Primal Rage powered, then let Scorch answer it."""
+    rage = attacker.primal_rage_bonus
+    attacker.primal_rage_bonus = 0
+    if rage <= 0 or dmg <= 0:
+        return
+    if rage >= PRIMAL_RAGE_CAP:
+        round_msg.append(f"  🦍 **PRIMAL RAGE!** {attacker.display_name} is in a full fury — +{rage} VLT behind that hit!")
+    else:
+        round_msg.append(f"  🦍 **PRIMAL RAGE** — {attacker.display_name} is hurting and angrier for it — +{rage} VLT behind that hit.")
+    _try_scorch_retaliation(attacker, defender, round_msg)
 
 
 def _has_nine_lives(fighter: Fighter) -> bool:
@@ -255,6 +287,8 @@ def apply_ability(fighter: Fighter, opponent: Fighter, round_num: int, ability: 
         should_trigger = True   # Round 1, only against a Cat (Nine Lives or Mini Nine Lives)
     elif trigger == "rounds_2_3" and round_num in (2, 3):
         should_trigger = True   # Start of rounds 2 and 3 (Spring Growth)
+    elif trigger == "when_hurt" and _primal_rage_amount(fighter) > 0:
+        should_trigger = True   # Any round that starts with HP already lost (Primal Rage; its bonus is applied in calculate_damage)
 
     if not should_trigger:
         return False, ""
@@ -722,7 +756,8 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
                         (trigger == "random_per_round" and random.random() < chance) or
                         (trigger == "chance_once" and round_num == _resolve_chance_once(attacker, ability_name, chance)) or
                         (trigger == "vs_nine_lives" and round_num == 1 and _has_nine_lives(defender)) or
-                        (trigger == "rounds_2_3" and round_num in (2, 3))
+                        (trigger == "rounds_2_3" and round_num in (2, 3)) or
+                        (trigger == "when_hurt" and _primal_rage_amount(attacker) > 0)
                     )
                     if would_fire and defender.spark_type == "null" and defender.spark_tier > 0 and not defender.spark_triggered:
                         cancel_chance = {1: 0.50, 2: 0.75, 3: 1.0}[defender.spark_tier]
@@ -848,6 +883,7 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
             else:
                 round_msg.append(f"  **{fighter_a.display_name}** {random.choice(WEAK_HIT)} — {dmg_a} damage.")
             fighter_b.hp -= dmg_a
+            _announce_primal_rage(fighter_a, fighter_b, dmg_a, round_msg)
 
             # Feeding Frenzy — bonus scales with how much HP fighter_b has already lost
             if any(isinstance(a, dict) and a.get("name") == "Feeding Frenzy" for a in fighter_a.abilities) and fighter_b.hp > 0 and not fighter_a.ability_blocked_this_round.get("Feeding Frenzy", False):
@@ -952,6 +988,7 @@ def resolve_battle(fighter_a: Fighter, fighter_b: Fighter) -> dict:
             else:
                 round_msg.append(f"  **{fighter_b.display_name}** {random.choice(WEAK_HIT)} — {dmg_b} damage.")
             fighter_a.hp -= dmg_b
+            _announce_primal_rage(fighter_b, fighter_a, dmg_b, round_msg)
 
             # Feeding Frenzy — bonus scales with how much HP fighter_a has already lost
             if any(isinstance(a, dict) and a.get("name") == "Feeding Frenzy" for a in fighter_b.abilities) and fighter_a.hp > 0 and not fighter_b.ability_blocked_this_round.get("Feeding Frenzy", False):

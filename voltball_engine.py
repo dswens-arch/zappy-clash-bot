@@ -402,6 +402,18 @@ HERO_SIGNATURES = {
     "Tree":   {"type": "late_bloom", "label": "Spring Growth (Coach)",
                "desc": "Quiet early, then grows into the second half.",
                "per_quarter": {3: 3.0, 4: 5.0}},
+
+    # ── Gorilla ──────────────────────────────────────────────────────────
+    # Mirrors its battle ability Primal Rage: the further behind the team is
+    # going into a quarter, the harder it comes back. Shark's Feeding Frenzy
+    # turned around -- Shark scores more when the OPPONENT trails, Gorilla
+    # when it trails itself. Nothing in Q1 (the score is level). Tuned to the
+    # same match WIN rate as the other coaches (~76% vs an uncoached copy of the
+    # same roster; the others run ~71-77%). Its average margin is smaller (~+5
+    # vs ~+8) because it only spends points closing gaps; tuned to +8 it wins ~80%.
+    "Gorilla": {"type": "comeback", "label": "Primal Rage (Coach)",
+               "desc": "The further behind it falls, the harder it hits back.",
+               "rate": 1.05, "cap": 20.0},
 }
 
 
@@ -743,6 +755,15 @@ def _apply_signature(quarter_num: int, team: "Team", opponent: "Team",
             delta = sig["penalty"]
             log.append(f"  🦸 **{label}** — {team.name} beams away {opponent.name}'s power (-{round(delta,1)} to {opponent.name}).")
             return delta, log, "opponent"
+        return 0.0, [], None
+
+    if sig_type == "comeback":
+        deficit = opp_running_total - own_running_total
+        if deficit > 0:
+            delta = min(sig["cap"], deficit * sig["rate"])
+            if delta > 0.1:
+                log.append(f"  🦸 **{label}** — {team.name} is behind and furious about it (+{round(delta,1)}).")
+                return delta, log, "self"
         return 0.0, [], None
 
     if sig_type == "frenzy":

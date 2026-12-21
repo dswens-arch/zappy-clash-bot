@@ -39,6 +39,9 @@ HERO_ASSET_IDS = {
     3684236824: "Bat",
     3686974146: "Bison",
     3817139074: "Tree",   # custom Hero, placeholder name
+    # GORILLA_ASA_PLACEHOLDER: add the Gorilla Hero's ASA ID here once it's minted, e.g.
+    # 1234567890: "Gorilla",
+    # Until then no wallet can hold a Gorilla, so nothing below reaches it.
 }
 
 COLLAB_ASSET_IDS = {
@@ -61,6 +64,8 @@ HERO_IMAGES = {
     "Bat":        "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Bat.jpg",
     "Bison":      "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Bison.jpg",
     "Tree":       "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Tree.jpg",
+    # Gorilla art goes in zappy-images-full/hero_Gorilla.jpg (1080px JPEG, like the others). Not added yet.
+    "Gorilla":    "https://raw.githubusercontent.com/dswens-arch/zappy-clash-bot/main/zappy-images-full/hero_Gorilla.jpg",
 }
 
 COLLAB_IMAGES = {
