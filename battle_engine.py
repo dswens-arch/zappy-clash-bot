@@ -123,7 +123,7 @@ def calculate_damage(attacker: Fighter, defender: Fighter, round_num: int) -> tu
         roll = random.uniform(*attacker.glitch_roll_range)
     else:
         roll = random.uniform(0.8, 1.2)
-    # Primal Rage (Gorilla): +1 VLT for every 2 HP lost so far, read at the
+    # Primal Rage (Gorilla): +1 VLT for every HP lost so far (up to +40), read at the
     # moment it swings, so a hit taken earlier in the same round already counts.
     # A Null companion can cancel it for a round that Gorilla starts hurt,
     # and it adds nothing while Abduction has beamed the VLT away.
@@ -218,8 +218,8 @@ CAT_UP_A_TREE_CHANCE = 0.50
 # Tree Hero: Spring Growth heal at the start of each round.
 SPRING_GROWTH_HEAL = {2: 35, 3: 60}
 # Gorilla Hero: Primal Rage gives +1 VLT for every this many HP lost, up to the cap.
-PRIMAL_RAGE_HP_PER_VLT = 2
-PRIMAL_RAGE_CAP = 30
+PRIMAL_RAGE_HP_PER_VLT = 1
+PRIMAL_RAGE_CAP = 40
 
 
 def _primal_rage_amount(fighter: "Fighter") -> int:
