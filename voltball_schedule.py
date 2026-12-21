@@ -16,6 +16,7 @@ partial second pass" discussion).
 
 import random
 from database import get_supabase
+import poll_gate
 
 
 def _generate_round_robin_rounds(team_ids: list[str]) -> list[list[tuple[str, str | None]]]:
@@ -91,6 +92,7 @@ def save_schedule(season_id: str, team_ids: list[str], week_count: int, shuffle_
     db = get_supabase()
     if rows:
         db.table("voltball_schedule").insert(rows).execute()
+        poll_gate.wake("voltball_schedule", "voltball_reminders")
     return rows
 
 
@@ -111,6 +113,7 @@ def save_playoff_round(season_id: str, week_number: int, pairings: list[tuple[st
     db = get_supabase()
     if rows:
         db.table("voltball_schedule").insert(rows).execute()
+        poll_gate.wake("voltball_schedule", "voltball_reminders")
     return rows
 
 
@@ -192,6 +195,7 @@ def open_week(season_id: str, week_number: int, kickoff_times: dict):
         db.table("voltball_schedule").update({"scheduled_kickoff_at": kickoff_at}).eq(
             "season_id", season_id
         ).eq("week_number", week_number).eq("team_a_id", team_a_id).eq("team_b_id", team_b_id).execute()
+    poll_gate.wake("voltball_schedule", "voltball_reminders")   # new kickoff times: resolver reads again
 
 
 def get_due_pairings(cutoff_iso: str) -> list[dict]:

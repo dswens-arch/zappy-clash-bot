@@ -253,30 +253,45 @@ async def close_auction(auction: dict, db, bot: discord.Client, channel_id: int 
 
 _bot_ref = None  # set during setup
 
+# Only read when the open auction's end time arrives, when an auction is
+# created here, or every 10 minutes (see poll_gate.py) -- not every 60s.
+import poll_gate
+_auction_gate = poll_gate.gate("clash_auctions")
+
 @tasks.loop(seconds=60)
 async def auction_checker():
     """Poll every 60s for auctions that have expired and close them."""
     import asyncio
+    now_dt = datetime.now(timezone.utc)
+    if not _auction_gate.ready(now_dt):
+        return
     try:
         db = get_db()
-        now = datetime.now(timezone.utc).isoformat()
+        horizon = _auction_gate.horizon(now_dt).isoformat()
 
-        # Wrap blocking Supabase call to avoid blocking the async event loop
-        def fetch_expired():
+        # Wrap blocking Supabase call to avoid blocking the async event loop.
+        # Reads up to 10 minutes ahead so the gate knows the next end time
+        # (an anti-snipe extension only ever pushes it later).
+        def fetch_ending():
             return db.table("clash_auctions") \
                 .select("*") \
                 .eq("status", "open") \
-                .lte("ends_at", now) \
+                .lte("ends_at", horizon) \
                 .execute()
 
-        result = await asyncio.to_thread(fetch_expired)
+        result = await asyncio.to_thread(fetch_ending)
+        rows = result.data or []
+        expired = [a for a in rows if (poll_gate.parse_ts(a.get("ends_at")) or now_dt) <= now_dt]
+        _auction_gate.schedule(
+            poll_gate.earliest(poll_gate.parse_ts(a.get("ends_at")) for a in rows if a not in expired), now_dt)
 
-        for auction in (result.data or []):
+        for auction in expired:
             print(f"[Auction] Auto-closing auction {auction['id']} — {auction['nft_name']}")
             await close_auction(auction, db, _bot_ref)
 
     except Exception as e:
-        print(f"[Auction] Checker error: {e}")
+        wait = _auction_gate.failed(now_dt)
+        print(f"[Auction] Checker error (next try in {int(wait.total_seconds())}s): {e}")
 
 
 # ─────────────────────────────────────────────
@@ -351,6 +366,7 @@ def setup_auction_commands(bot: discord.Client, tree: app_commands.CommandTree, 
         }
 
         result = db.table("clash_auctions").insert(row).execute()
+        _auction_gate.wake()
         auction = result.data[0]
 
         embed = build_auction_embed(auction, db)

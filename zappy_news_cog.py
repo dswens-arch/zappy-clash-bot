@@ -73,8 +73,11 @@ BREAKING_CAP   = int(os.environ.get("NEWS_BREAKING_CAP", 2))     # breaking / lo
 BREAKING_GAP_MIN = int(os.environ.get("NEWS_BREAKING_GAP_MIN", 90))
 BREAKING_UPSET_ROUND = int(os.environ.get("NEWS_BREAKING_UPSET_ROUND", 3))
 BREAKING_LOOKBACK_H  = 3          # never report events older than this
-BREAKING_POLL_MIN    = 3
+# Was 3. Each poll runs several queries; breaking stories can be up to
+# BREAKING_LOOKBACK_H old anyway, so a 10-minute look costs nothing visible.
+BREAKING_POLL_MIN    = int(os.environ.get("NEWS_BREAKING_POLL_MIN", 10))
 STARTUP_DELAY_MIN    = (1, 3)     # first scheduled broadcast after a (re)start (when nothing was posted recently)
+COUNT_CACHE = timedelta(minutes=30)   # how long a news_log count is trusted
 BREAKING_BOOT_QUIET_MIN = 2       # breaking poller stays silent this long after a (re)start
 
 # segment -> (weight, min minutes between two posts of that segment)
@@ -183,6 +186,10 @@ class ZappyNewsCog(commands.Cog):
         self.next_post_at: datetime | None = None
         self.boot_quiet_until = _now() + timedelta(minutes=BREAKING_BOOT_QUIET_MIN)
         self._post_lock = asyncio.Lock()
+        # (local date, breaking) -> (count, read_at). Only this bot writes
+        # news_log, and broadcast() bumps the cached number, so the count
+        # query runs about once every COUNT_CACHE instead of every poll.
+        self._count_cache: dict[tuple[str, bool], tuple[int, datetime]] = {}
         self._sparks: dict[int, tuple[datetime, dict]] = {}
         self._registry = {
             "clash_recap":     self.seg_clash_recap,
@@ -353,14 +360,28 @@ class ZappyNewsCog(commands.Cog):
         return QUIET_START <= h < QUIET_END
 
     async def _count_today(self, breaking: bool) -> int:
-        start = self._local_now().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        local_midnight = self._local_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        key = (local_midnight.date().isoformat(), breaking)
+        hit = self._count_cache.get(key)
+        if hit and _now() - hit[1] < COUNT_CACHE:
+            return hit[0]
+        start = local_midnight.astimezone(timezone.utc)
         try:
             res = (await self._q(lambda: self.db.table("news_log").select("id", count="exact")
                                  .eq("breaking", breaking).gte("posted_at", _iso(start)).execute()))
-            return res.count if res.count is not None else len(res.data or [])
+            n = res.count if res.count is not None else len(res.data or [])
+            self._count_cache = {k: v for k, v in self._count_cache.items() if k[0] == key[0]}
+            self._count_cache[key] = (n, _now())
+            return n
         except Exception as e:
             print(f"[news] count failed: {e}")
             return 0
+
+    def _bump_count(self, breaking: bool):
+        key = (self._local_now().date().isoformat(), breaking)
+        hit = self._count_cache.get(key)
+        if hit:
+            self._count_cache[key] = (hit[0] + 1, hit[1])
 
     def _roll_next(self):
         self.next_post_at = _now() + timedelta(minutes=random.randint(MIN_MINUTES, MAX_MINUTES))
@@ -528,6 +549,7 @@ class ZappyNewsCog(commands.Cog):
         else:
             self.last_posted[log_key or seg_key] = now
             self.last_segment = log_key or seg_key
+        self._bump_count(breaking)
         try:
             await self._q(lambda: self.db.table("news_log").insert({
                 "segment": log_key or seg_key, "anchor_asset_id": anchor.asset_id,

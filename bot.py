@@ -3238,7 +3238,10 @@ async def quota_warning_watcher():
     precise total.
     """
     try:
-        from algo_quota_guard import pop_warning_if_due
+        from algo_quota_guard import pop_warning_if_due, flush_call_count
+        # Writes any Algorand calls counted in memory (record_call batches
+        # them), then reads the row only if that crossed the warning line.
+        await asyncio.to_thread(flush_call_count)
         count = await asyncio.to_thread(pop_warning_if_due)
         if count is None:
             return
