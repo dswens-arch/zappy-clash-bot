@@ -149,10 +149,8 @@ def extract_traits(meta: dict) -> dict:
 def get_supabase():
     """Create a Supabase client from env vars. Swap this out to reuse an existing
     singleton if your bot already has one set up."""
-    from supabase import create_client
-    url = os.environ["SUPABASE_URL"]
-    key = os.environ["SUPABASE_KEY"]
-    return create_client(url, key)
+    from database import get_supabase as _shared
+    return _shared()
 
 
 class ZappyImportCog(commands.Cog):

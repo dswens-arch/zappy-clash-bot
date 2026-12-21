@@ -30,16 +30,17 @@ logger = logging.getLogger("db_resilience")
 
 _PATCHED_FLAG = "_resilience_patched"
 
+# Timeouts are deliberately NOT retried. Each retry waits out the whole timeout
+# again, so three tries turned one slow Supabase moment into a freeze several
+# times longer (the bot's calls run on Discord's event loop). A write that
+# timed out may also have gone through already. Dropped connections fail fast,
+# so those are still retried.
 RETRYABLE_EXCEPTIONS = (
     httpcore.RemoteProtocolError,
     httpcore.ConnectError,
-    httpcore.ConnectTimeout,
-    httpcore.ReadTimeout,
     httpcore.ReadError,
     httpx.RemoteProtocolError,
     httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.ReadTimeout,
     httpx.ReadError,
     ConnectionError,
 )

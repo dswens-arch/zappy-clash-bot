@@ -1617,7 +1617,7 @@ class SparkOfficeCog(commands.Cog):
         from algo_layer import _send_algo
         from algo_quota_guard import is_quota_blocked
 
-        if is_quota_blocked():
+        if await asyncio.to_thread(is_quota_blocked):
             print("[spark_office] Skipping ALGO payout pass — quota block active.")
             # _send_algo would catch this per-wallet anyway (it self-guards),
             # but skipping the whole pass here avoids N redundant "will

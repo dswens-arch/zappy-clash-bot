@@ -340,11 +340,11 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
     cached for WALLET_CACHE_TTL; errors for the much shorter ERROR_CACHE_TTL.
     The cache is Supabase-backed so it survives restarts/redeploys.
     """
-    cached = _get_cached_wallet_result(wallet_address)
+    cached = await asyncio.to_thread(_get_cached_wallet_result, wallet_address)
     if cached is not None:
         # A cached ERROR (e.g. from a quota 403) shouldn't lock a player out of
         # the games when we still have their last good holdings on file.
-        if cached.get("error") and is_quota_blocked():
+        if cached.get("error") and await asyncio.to_thread(is_quota_blocked):
             good = _last_good_from_entry(cached)
             if good:
                 return {**good, "stale_fallback": True}
@@ -358,14 +358,14 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
         "error":   None,
     }
 
-    if is_quota_blocked():
+    if await asyncio.to_thread(is_quota_blocked):
         # Quota block active: serve the last known good holdings (NFT ownership
         # rarely changes within hours) instead of failing every game command.
         good = get_last_known_wallet_result(wallet_address)
         if good:
             return {**good, "stale_fallback": True}
         result["error"] = "Algorand API quota exceeded — try again later."
-        _store_wallet_result(wallet_address, result)
+        await asyncio.to_thread(_store_wallet_result, wallet_address, result)
         return result
 
     try:
@@ -381,7 +381,7 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
                     params["next"] = next_token
 
                 headers = {"X-Indexer-API-Token": os.getenv("INDEXER_TOKEN", "")}
-                record_call()
+                await asyncio.to_thread(record_call)
                 status, data, body403 = None, None, ""
                 try:
                     async with session.get(url, params=params, headers=headers,
@@ -395,12 +395,12 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
                     status = None  # treated as a primary failure below
 
                 if status == 403:
-                    mark_quota_exceeded(detail=f"algorand_lookup: primary indexer 403 {body403}"[:500])
+                    await asyncio.to_thread(mark_quota_exceeded, detail=f"algorand_lookup: primary indexer 403 {body403}"[:500])
                     good = get_last_known_wallet_result(wallet_address)
                     if good:
                         return {**good, "stale_fallback": True}
                     result["error"] = "Algorand API quota exceeded — try again later."
-                    _store_wallet_result(wallet_address, result)
+                    await asyncio.to_thread(_store_wallet_result, wallet_address, result)
                     return result
 
                 if data is not None:
@@ -415,27 +415,27 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
                 # so an ordinary 4xx doesn't silently double our call volume.
                 if status is not None and status < 500:
                     result["error"] = f"Indexer returned {status}"
-                    _store_wallet_result(wallet_address, result)
+                    await asyncio.to_thread(_store_wallet_result, wallet_address, result)
                     return result
 
                 fallback_url = f"{INDEXER_URL2}/v2/accounts/{wallet_address}/assets"
-                record_call()
+                await asyncio.to_thread(record_call)
                 try:
                     async with session.get(fallback_url, params=params, headers=headers,
                                            timeout=aiohttp.ClientTimeout(total=15)) as resp2:
                         if resp2.status == 403:
-                            mark_quota_exceeded(detail=f"algorand_lookup: fallback indexer 403 {_describe_403(resp2, await resp2.text())}"[:500])
+                            await asyncio.to_thread(mark_quota_exceeded, detail=f"algorand_lookup: fallback indexer 403 {_describe_403(resp2, await resp2.text())}"[:500])
                             result["error"] = "Algorand API quota exceeded — try again later."
-                            _store_wallet_result(wallet_address, result)
+                            await asyncio.to_thread(_store_wallet_result, wallet_address, result)
                             return result
                         if resp2.status != 200:
                             result["error"] = f"Both indexers failed: {status}, {resp2.status}"
-                            _store_wallet_result(wallet_address, result)
+                            await asyncio.to_thread(_store_wallet_result, wallet_address, result)
                             return result
                         data2 = await resp2.json()
                 except (asyncio.TimeoutError, aiohttp.ClientError) as e2:
                     result["error"] = f"Both indexers failed: {status}, {e2}"
-                    _store_wallet_result(wallet_address, result)
+                    await asyncio.to_thread(_store_wallet_result, wallet_address, result)
                     return result
 
                 assets.extend(data2.get("assets", []))
@@ -450,7 +450,7 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
             from token_rewards import REWARD_TOKEN_ID as _ZAPP_ID
             _zapp = next((a.get("amount", 0) for a in assets if a.get("asset-id") == _ZAPP_ID), 0)
             result["zapp_balance"] = _zapp
-            _write_asset_balance_cache(wallet_address, _ZAPP_ID, _zapp)
+            await asyncio.to_thread(_write_asset_balance_cache, wallet_address, _ZAPP_ID, _zapp)
         except Exception as e:
             print(f"[algorand_lookup] couldn't seed ZAPP balance from wallet lookup: {e}")
 
@@ -493,7 +493,7 @@ async def verify_wallet_owns_zappy(wallet_address: str) -> dict:
     if result["error"]:
         print(f"[algorand_lookup] wallet check error for {wallet_address[:8]}...: {result['error']}")
 
-    _store_wallet_result(wallet_address, result)
+    await asyncio.to_thread(_store_wallet_result, wallet_address, result)
     return result
 
 
@@ -635,28 +635,28 @@ async def get_asset_balance_info(
     lookup -> live indexer (skipped while the quota breaker is open). A failed
     lookup is never reported as 0.
     """
-    cached, age = _read_asset_balance_cache(wallet_address, asset_id)
+    cached, age = await asyncio.to_thread(_read_asset_balance_cache, wallet_address, asset_id)
     if cached is not None and age is not None and age < max_age:
         return {"balance": cached, "fresh": True, "reason": None}
 
     if cached is None:
-        cached = _zapp_from_wallet_result(wallet_address, asset_id)   # age unknown -> stale
+        cached = await asyncio.to_thread(_zapp_from_wallet_result, wallet_address, asset_id)   # age unknown -> stale
 
     def _stale(reason: str) -> dict:
         return {"balance": cached, "fresh": False, "reason": reason}
 
-    if is_quota_blocked():
+    if await asyncio.to_thread(is_quota_blocked):
         return _stale("quota_blocked")
 
     url     = f"{INDEXER_URL}/v2/accounts/{wallet_address}/assets"
     headers = {"X-Indexer-API-Token": os.getenv("INDEXER_TOKEN", "")}
-    record_call()
+    await asyncio.to_thread(record_call)
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params={"asset-id": asset_id}, headers=headers,
                                    timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 403:
-                    mark_quota_exceeded(
+                    await asyncio.to_thread(mark_quota_exceeded, 
                         detail=f"get_asset_balance 403 {_describe_403(resp, await resp.text())}"[:500]
                     )
                     return _stale("quota_blocked")
@@ -668,7 +668,7 @@ async def get_asset_balance_info(
 
     balance = next((a.get("amount", 0) for a in data.get("assets", [])
                     if a.get("asset-id") == asset_id), 0)
-    _write_asset_balance_cache(wallet_address, asset_id, balance)
+    await asyncio.to_thread(_write_asset_balance_cache, wallet_address, asset_id, balance)
     return {"balance": balance, "fresh": True, "reason": None}
 
 

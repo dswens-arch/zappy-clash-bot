@@ -1631,9 +1631,10 @@ class VoltballCog(commands.Cog):
                 continue
             self._late_alerted.add(pairing["id"])
             try:
-                team_a = get_team_by_id(pairing["team_a_id"]) or {}
-                team_b = get_team_by_id(pairing["team_b_id"]) or {}
-                season = get_supabase().table("voltball_seasons").select("guild_id").eq("id", pairing["season_id"]).execute().data
+                team_a = await asyncio.to_thread(get_team_by_id, pairing["team_a_id"]) or {}
+                team_b = await asyncio.to_thread(get_team_by_id, pairing["team_b_id"]) or {}
+                season = await asyncio.to_thread(
+                    lambda: get_supabase().table("voltball_seasons").select("guild_id").eq("id", pairing["season_id"]).execute().data)
                 guild_id = season[0]["guild_id"] if season else None
                 label = "Playoffs" if pairing.get("is_playoff") else f"Week {pairing['week_number']}"
                 msg = (
