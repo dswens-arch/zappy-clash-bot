@@ -45,7 +45,7 @@ HERO_PUZZLE = {
     "Cat": "trivia",   "Bat": "trivia",    "Buck": "trivia",  "Bear": "trivia",
     "Eagle": "odd",    "Alien": "odd",     "Snake": "odd",    "Rabbit": "odd",
     "Wolf": "circuit", "Frog": "circuit",  "Shark": "circuit", "Bison": "circuit",
-    "Crocodile": "circuit", "Tree": "trivia",
+    "Crocodile": "circuit", "Tree": "trivia", "Gorilla": "circuit",
 }
 
 TRAITS_BY_DIFFICULTY = {

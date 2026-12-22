@@ -346,6 +346,7 @@ HERO_STATS = {
     "Alien":      {"VLT": 78, "INS": 88, "SPK": 72, "abilities": [{"name": "Abduction", "desc": "30% chance to strike round 1, 70% chance to wait for round 2. Whenever it fires, beams away the opponent's VLT for that round.", "trigger_round": "weighted_1_2"}]},
     "Bat":        {"VLT": 80, "INS": 78, "SPK": 85, "abilities": [{"name": "Echolocation", "desc": "Round 1: 50% chance to strike first, and permanently cuts the opponent's SPK by 20. One-time only.", "trigger_round": 1}]},
     "Bison":      {"VLT": 90, "INS": 80, "SPK": 60, "abilities": [{"name": "Stampede", "desc": "Deals flat bonus damage every round, on top of its normal attack. No conditions, no RNG.", "trigger_round": "every"}]},
+    "Gorilla":    {"VLT": 86, "INS": 84, "SPK": 68, "abilities": [{"name": "Primal Rage", "desc": "+1 VLT for every HP it has lost, up to +40. The more you hurt it, the angrier it gets.", "trigger_round": "when_hurt"}]},
     # Custom Hero from the custom Hero auction. "Tree" is a placeholder key until
     # the winner picks a name. It is also the display name ("Zappy Hero — Tree")
     # and the image filename (hero_Tree.jpg).

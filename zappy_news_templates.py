@@ -109,6 +109,7 @@ HERO_VOICE = {
     "Cat": "smug", "Snake": "smug", "Frog": "calm", "Buck": "calm", "Alien": "baffled",
     "Bear": "gruff", "Bison": "gruff", "Wolf": "hype", "Eagle": "hype", "Rabbit": "chipper",
     "Bat": "conspiracy", "Shark": "deadpan", "Crocodile": "deadpan", "Tree": "calm",
+    "Gorilla": "gruff",
 }
 
 # ── Trait asides ───────────────────────────────────────────────────────────────
@@ -183,4 +184,5 @@ HERO_SIGNATURE = {  # Hero -> signature ability (from stats_engine.HERO_STATS)
     "Wolf": "Pack Hunt", "Frog": "Patience", "Eagle": "Talon Strike", "Buck": "Antler Clash",
     "Snake": "Venom Bite", "Shark": "Feeding Frenzy", "Alien": "Abduction",
     "Bat": "Echolocation", "Bison": "Stampede", "Tree": "Spring Growth",
+    "Gorilla": "Primal Rage",
 }
