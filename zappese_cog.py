@@ -2,9 +2,9 @@
 zappese_cog.py — Zappese, a nonsense job game for Zappies holders.
 
 Your Zappy offers you a job in its own language. You press a glyph you can't
-read, and the Zappy is out until the next payday (9 AM Central by default):
-each Zappy works once a day, and everything comes back and pays out together.
-Then you read a report you can't understand. The only readable part
+read, wait (from 1 to about 12 hours, set by the word), and read a report you
+can't understand. Each Zappy works once a day; new cards open for everyone at
+9 AM Central, and each job pays as soon as it comes back. The only readable part
 is what came back. Holders crack the language together; the bot never
 confirms a guess.
 
@@ -57,13 +57,13 @@ HISTORY_LIMIT = 12
 # Settings an admin may change with /zappese-admin set (all numbers).
 TUNABLE = ["base_amount", "amount_scale", "odds_scale", "jackpot_mult", "max_job_payout",
            "daily_cap_algo", "nft_chance", "translator_chance", "decoy_chance", "rosetta_chance",
-           "loose_chance", "rare_chance", "hero_echo_chance", "payday_hour", "test_return_minutes"]
+           "loose_chance", "rare_chance", "hero_echo_chance", "day_start_hour", "test_minutes_per_hour"]
 
 DEFAULT_SETTINGS = {
     "enabled": False, "base_amount": 0.03, "amount_scale": 1.0, "odds_scale": 1.0, "jackpot_mult": 2.0,
     "max_job_payout": 0.5, "daily_cap_algo": 3.0, "nft_chance": 0.002, "translator_chance": 0.01,
     "decoy_chance": 0.10, "rosetta_chance": 0.05, "loose_chance": 0.25, "rare_chance": 0.15,
-    "hero_echo_chance": 0.15, "payday_hour": 9, "test_return_minutes": 3,
+    "hero_echo_chance": 0.15, "day_start_hour": 9, "test_minutes_per_hour": 1,
 }
 
 
@@ -200,15 +200,15 @@ class ZappeseCog(commands.Cog):
     def channel(self):
         return self.bot.get_channel(CHANNEL_ID) if CHANNEL_ID else None
 
-    def payday_hour(self) -> int:
+    def day_start_hour(self) -> int:
         try:
-            return int(self.settings.get("payday_hour", E.DEFAULT_PAYDAY_HOUR)) % 24
+            return int(self.settings.get("day_start_hour", E.DEFAULT_DAY_START_HOUR)) % 24
         except (TypeError, ValueError):
-            return E.DEFAULT_PAYDAY_HOUR
+            return E.DEFAULT_DAY_START_HOUR
 
     def today(self) -> date:
-        """The Zappese day, which runs from one payday to the next."""
-        return E.today_central(hour=self.payday_hour())
+        """The Zappese day: new cards open at 9 AM Central for everyone."""
+        return E.today_central(hour=self.day_start_hour())
 
     def live(self) -> bool:
         return bool(self.settings.get("enabled")) and self.channel() is not None
@@ -350,16 +350,16 @@ class ZappeseCog(commands.Cog):
             await interaction.followup.send("That card changed. Run `/zappese cards` again.", ephemeral=True)
             return
         snap = E.press_snapshot(lex, word, day)
+        etype = (snap.get("effect") or {}).get("type")
         now = datetime.now(timezone.utc)
+        if etype == "pack_bonus":
+            res = await self._q(lambda: self.db.table("zappese_jobs").select("id").eq("discord_user_id", uid)
+                                .eq("status", "working").execute())
+            snap["active_jobs"] = len(res.data or [])
         own = sorted({E.dialect_of(lex, x) for x in holdings})
-        # Once a day: every Zappy sent today comes back at the next payday and
-        # can't be sent again until then. Test jobs come back in minutes.
-        if test:
-            back = now + timedelta(minutes=float(self.settings.get("test_return_minutes", 3)))
-        else:
-            back = E.payday_after(day, self.payday_hour())
-        if snap.get("early_hours"):
-            back = min(back, now + (timedelta(minutes=1) if test else timedelta(hours=snap["early_hours"])))
+        hours = snap["hours"]
+        away = timedelta(minutes=hours * float(self.settings.get("test_minutes_per_hour", 1))) if test \
+            else timedelta(hours=hours)
         row = {
             "kind": "job", "discord_user_id": uid, "wallet": wallet, "zappy_asset_id": int(hd["asset_id"]),
             "zappy_name": hd["name"], "card_date": day.isoformat(), "card_slot": slot,
@@ -368,7 +368,7 @@ class ZappeseCog(commands.Cog):
             "meta": {"snap": snap, "dialect": card["dialect"], "own_dialects": own, "line": card["line"],
                      "channel_id": str(interaction.channel_id) if test else None,
                      "image_url": hd.get("image_url")},
-            "started_at": now.isoformat(), "returns_at": back.isoformat(), "status": "working",
+            "started_at": now.isoformat(), "returns_at": (now + away).isoformat(), "status": "working",
             "test": test,
         }
         try:
@@ -572,14 +572,14 @@ class ZappeseCog(commands.Cog):
 
     async def _resolve(self, lex: E.Lexicon, rows: list[dict]) -> list[dict]:
         today = self.today()
-        start = E.payday_after(today, self.payday_hour(), days=0)
+        start = E.day_start(today, self.day_start_hour())
         dates = sorted({r["card_date"] for r in rows})
         res = await self._q(lambda: self.db.table("zappese_jobs").select(
             "id,discord_user_id,chosen_word,outcome,status,payout,test,resolved_at,kind,card_date")
             .in_("card_date", dates).execute())
         todays = res.data or []
-        # The daily cap counts what was paid out since this morning's payday,
-        # including later parts of jobs from earlier days.
+        # The daily cap counts what was paid out today, including later parts
+        # of jobs from earlier days.
         paid_today = await self._q(lambda: self.db.table("zappese_jobs").select("payout")
                                    .eq("status", "complete").eq("test", False)
                                    .gte("resolved_at", start.isoformat()).execute())
@@ -593,8 +593,7 @@ class ZappeseCog(commands.Cog):
                       and lex.words[r["chosen_word"]].kind == "hero"]
         cap = float(self.settings.get("daily_cap_algo", 3.0))
 
-        # Everyone comes back at payday together, so a word that counts other
-        # holders' misses goes last, after the rest of the batch has landed.
+        # A word that counts other holders' misses goes last in a batch.
         def counts_misses(r):
             w = lex.words.get(r.get("chosen_word") or "")
             return bool(w and (w.effect or {}).get("type") == "frenzy")
@@ -627,8 +626,7 @@ class ZappeseCog(commands.Cog):
             if not test and spent + algo > cap:
                 algo = 0.0
             text, _ = E.build_report(lex, word=row["chosen_word"], glyph_text=None, dialect=meta.get("dialect", ""),
-                                     outcome="out:parts" if algo else "out:nothing",
-                                     units=float(meta.get("part_units") or 0) if algo else 0,
+                                     outcome="out:parts" if algo else "out:nothing", hours=meta.get("snap", {}).get("hours", 4),
                                      day=day, rng=rng, settings={**self.settings, "loose_chance": 1.0})
             upd = {"status": "complete", "resolved_at": now.isoformat(), "outcome": "out:parts",
                    "payout": algo, "report_text": text}
@@ -637,11 +635,7 @@ class ZappeseCog(commands.Cog):
 
         snap = meta.get("snap") or E.press_snapshot(lex, row["chosen_word"], day)
         etype = (snap.get("effect") or {}).get("type")
-        started = poll_gate.parse_ts(row.get("started_at")) or now
-        back = poll_gate.parse_ts(row.get("returns_at")) or now
-        ctx = {"misses_today": misses_today, "hours_away": max(0.0, (back - started).total_seconds() / 3600),
-               "active_jobs": sum(1 for r in todays if r["discord_user_id"] == uid and r.get("kind") == "job"
-                                  and r["card_date"] == row["card_date"] and r.get("id") != row.get("id"))}
+        ctx = {"active_jobs": snap.get("active_jobs", 0), "misses_today": misses_today}
         if etype == "miss_streak":
             res = await self._q(lambda: self.db.table("zappese_jobs").select("outcome").eq("discord_user_id", uid)
                                 .eq("kind", "job").eq("status", "complete").order("resolved_at", desc=True)
@@ -665,11 +659,9 @@ class ZappeseCog(commands.Cog):
         parts = result.get("parts")
         pay_now = parts[0] if parts else algo
         outcome = result["outcome"]
-        units = result["units"]
         if not test and pay_now and spent + pay_now > cap:
             print(f"[zappese] daily cap reached, job {row['id']} pays 0 (would have been {pay_now})")
-            pay_now, parts, outcome, units = 0.0, None, "out:nothing", 0.0
-        shares = [p / algo for p in parts] if parts and algo else None
+            pay_now, parts, outcome = 0.0, None, "out:nothing"
 
         extra = []
         if etype == "foreign_word":
@@ -681,8 +673,7 @@ class ZappeseCog(commands.Cog):
             extra.append(rng.choice(others))
         glyph_text = self.emoji_text(row.get("pressed_glyph"), row.get("pressed_hand") or 0)
         text, rosetta = E.build_report(lex, word=row["chosen_word"], glyph_text=glyph_text,
-                                       dialect=meta.get("dialect", ""), outcome=outcome,
-                                       units=units * shares[0] if shares else units,
+                                       dialect=meta.get("dialect", ""), outcome=outcome, hours=snap["hours"],
                                        day=day, rng=rng, settings=self.settings, extra_tokens=extra)
 
         translator = rng.random() < float(self.settings.get("translator_chance", .01))
@@ -700,13 +691,12 @@ class ZappeseCog(commands.Cog):
 
         if parts and len(parts) > 1:
             for i, part in enumerate(parts[1:], start=1):
-                later = (now + timedelta(minutes=i * float(self.settings.get("test_return_minutes", 3)))
-                         if test else E.payday_after(day, self.payday_hour(), days=1 + i))
+                later = now + (timedelta(minutes=i * 24 * float(self.settings.get("test_minutes_per_hour", 1)))
+                               if test else timedelta(hours=24 * i))
                 child = {k: row[k] for k in ("discord_user_id", "wallet", "zappy_asset_id", "zappy_name",
                                              "card_date", "chosen_word", "pressed_glyph", "pressed_hand", "test")}
                 child.update({"kind": "part", "parent_id": row["id"], "returns_at": later.isoformat(),
-                              "status": "working", "meta": {**meta, "part_algo": part, "part": i + 1,
-                                                            "part_units": units * shares[i]}})
+                              "status": "working", "meta": {**meta, "part_algo": part, "part": i + 1}})
                 await self._q(lambda c=child: self.db.table("zappese_jobs").insert(c).execute())
             poll_gate.wake(GATE)
 
@@ -799,10 +789,10 @@ class ZappeseCog(commands.Cog):
         rows = res.data or []
         live_rows = [r for r in rows if not r.get("test")]
         scale = os.environ.get("SPARK_JOBS_PAYOUT_SCALE", "1.0")
-        payday = E.payday_after(today, self.payday_hour())
+        opens = E.day_start(today + timedelta(days=1), self.day_start_hour())
         lines = [
             f"**Switched on:** {'yes' if self.settings.get('enabled') else 'no (admins can play in test mode)'}",
-            f"**Next payday:** <t:{int(payday.timestamp())}:f>, when today's Zappies come back and get paid",
+            f"**Next cards open:** <t:{int(opens.timestamp())}:f>",
             f"**Channel:** {f'<#{CHANNEL_ID}>' if self.channel() else 'not set (ZAPPESE_CHANNEL_ID)'}",
             f"**Words:** {sum(kinds.values())} " + (", ".join(f"{v} {k}" for k, v in sorted(kinds.items())) or "none"),
             f"**Glyph emoji uploaded:** {len(need & have)} of {len(need)}",
@@ -1060,7 +1050,7 @@ class ZappeseCog(commands.Cog):
                           .eq("word", old.word).execute())
         row = {"word": w, "kind": "hero", "dialect": "hero", "pool": "hero",
                "meaning_key": f"hero:{hero_name.lower()}", "hero": hero_name, "hero_asset_id": asset,
-               "meaning_text": meaning or E.EFFECTS[effect.value]["desc"], "pay_mult": 1.0,
+               "meaning_text": meaning or E.EFFECTS[effect.value]["desc"], "time_hours": 4, "pay_mult": 1.0,
                "risk": "mid", "p_hit": 0.36, "effect": eff, "glyph_id": glyph_id, "active": True}
         await self._q(lambda: self.db.table("zappese_words").upsert(row, on_conflict="word").execute())
         made = 0

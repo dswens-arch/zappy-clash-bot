@@ -63,8 +63,8 @@ DEFAULT_SETTINGS = {
     "loose_chance": 0.25,
     "rare_chance": 0.15,
     "hero_echo_chance": 0.15,
-    "payday_hour": 9,           # Central: Zappies come back, get paid, and new cards open
-    "test_return_minutes": 3,   # admin test jobs come back this fast
+    "day_start_hour": 9,        # Central: new cards open for everyone
+    "test_minutes_per_hour": 1,  # admin test jobs come back this fast
 }
 
 
@@ -73,12 +73,14 @@ def _risk_text(risk: str) -> str:
             "high": "pays now and then", "gamble": "nothing or a big win"}[risk]
 
 
-def _job_name(risk: str, pay: float) -> str:
-    if risk == "gamble":
-        return "A long shot"
-    if risk == "high":
-        return "A risky job"
-    return "A big steady job" if pay >= 1.5 else ("A small sure job" if pay < 1 else "A steady job")
+def _hours_name(hours: float) -> str:
+    if hours <= 1:
+        return "An errand"
+    if hours <= 3:
+        return "A short shift"
+    if hours <= 5:
+        return "A steady shift"
+    return "A long haul"
 
 
 def _p_hit(pay: float, risk: str, edge: float, jackpot_mult: float = 2.0) -> float:
@@ -96,13 +98,17 @@ def _meanings(rng: random.Random) -> list[dict]:
     rng.shuffle(risks)
     out = []
     for i, risk in enumerate(risks):
-        pay = {"low": [0.5, 0.75, 1.0, 1.5], "mid": [0.75, 1.0, 1.25, 1.5, 2.0],
+        hours = rng.choice([1, 2, 3, 4, 4, 5, 6, 8, 10, 12])
+        pay = {"low": [0.5, 0.75, 1.0], "mid": [0.75, 1.0, 1.25, 1.5],
                "high": [1.25, 1.5, 2.0], "gamble": [2.5, 3.0]}[risk]
         pay = rng.choice(pay)
+        if hours >= 8 and risk in ("low", "mid"):
+            pay = max(pay, 1.5)
         edge = round(rng.uniform(.8, 1.2), 3)
         key = f"m{i:02d}"
-        text = f"{_job_name(risk, pay)}: pays {pay:g}x when it pays, {_risk_text(risk)}."
-        out.append({"key": key, "pay": pay, "risk": risk,
+        text = (f"{_hours_name(hours)}: about {hours} hour{'s' if hours != 1 else ''} away, "
+                f"pays {pay:g}x when it pays, {_risk_text(risk)}.")
+        out.append({"key": key, "hours": hours, "pay": pay, "risk": risk,
                     "p_hit": _p_hit(pay, risk, edge), "text": text})
     return out
 
@@ -169,7 +175,7 @@ def build(seed: str, heroes: list[dict]) -> dict:
     words: list[dict] = []
     for (pool, dialect), m in assigned:
         words.append({"word": new_word(), "kind": "job", "dialect": dialect, "pool": pool,
-                      "meaning_key": m["key"], "meaning_text": m["text"],
+                      "meaning_key": m["key"], "meaning_text": m["text"], "time_hours": m["hours"],
                       "pay_mult": m["pay"], "risk": m["risk"], "p_hit": m["p_hit"], "day_rules": {}})
 
     # False friends: a near-spelling in another dialect with another meaning.
@@ -194,17 +200,17 @@ def build(seed: str, heroes: list[dict]) -> dict:
     for d in range(7):
         far = (d + 4) % 7
         words.append({"word": new_word(), "kind": "day", "dialect": "shared", "pool": "shared",
-                      "meaning_key": f"day{d}a", "pay_mult": 1.0, "risk": "mid",
+                      "meaning_key": f"day{d}a", "time_hours": 4, "pay_mult": 1.0, "risk": "mid",
                       "p_hit": _p_hit(1.0, "mid", 1.0),
                       "day_rules": {"home": d, "pay": {str(d): 1.7, str(far): 0.5}},
                       "meaning_text": f"{WEEKDAYS[d]} luck: pays much more on {WEEKDAYS[d]}s and "
                                       f"less on {WEEKDAYS[far]}s."})
         words.append({"word": new_word(), "kind": "day", "dialect": "shared", "pool": "shared",
-                      "meaning_key": f"day{d}b", "pay_mult": 1.0, "risk": "low",
+                      "meaning_key": f"day{d}b", "time_hours": 3, "pay_mult": 1.0, "risk": "low",
                       "p_hit": _p_hit(1.0, "low", 1.0),
-                      "day_rules": {"home": d, "pay": {str(d): 2.0}, "pay_else": 0.6},
-                      "meaning_text": f"{WEEKDAYS[d]} special: a safe job that pays 2x on {WEEKDAYS[d]}s "
-                                      f"and weakly on other days."})
+                      "day_rules": {"home": d, "pay": {str(d): 2.0}, "pay_else": 0.6, "hours": {str(d): 8}},
+                      "meaning_text": f"{WEEKDAYS[d]} rest: an 8-hour shift that pays 2x on {WEEKDAYS[d]}s, "
+                                      f"and a weak short shift on other days."})
 
     # Outcome and number words (reports only).
     for key, n in OUTCOMES.items():
@@ -214,9 +220,9 @@ def build(seed: str, heroes: list[dict]) -> dict:
                               "out:paid": "It paid.", "out:nothing": "Nothing found.",
                               "out:jackpot": "Jackpot!", "out:early": "Back early.",
                               "out:small": "A little something.", "out:parts": "Paid in parts."}[key]})
-    for n in range(1, 9):
+    for n in range(1, 13):
         words.append({"word": new_word(2, 6), "kind": "number", "dialect": "any", "pool": "report",
-                      "meaning_key": f"num:{n}", "meaning_text": f"The number {n}."})
+                      "meaning_key": f"num:{n}", "meaning_text": f"The number {n} (hours away)."})
 
     # Hero words.
     for hw in heroes:
@@ -225,7 +231,7 @@ def build(seed: str, heroes: list[dict]) -> dict:
                       "meaning_key": f"hero:{hw['hero'].lower()}", "hero": hw["hero"],
                       "hero_asset_id": hw.get("hero_asset_id"),
                       "meaning_text": hw.get("meaning_text") or E.EFFECTS.get(eff["type"], {}).get("desc", ""),
-                      "pay_mult": hw.get("pay_mult", 1.0),
+                      "time_hours": hw.get("time_hours", 4), "pay_mult": hw.get("pay_mult", 1.0),
                       "risk": hw.get("risk", "mid"), "p_hit": hw.get("p_hit", _p_hit(1.0, "mid", 1.15)),
                       "effect": eff, "day_rules": {}})
 
@@ -312,7 +318,7 @@ def _q(v) -> str:
     return "'" + str(v).replace("'", "''") + "'"
 
 
-WORD_COLS = ["word", "kind", "dialect", "pool", "meaning_key", "meaning_text", "pay_mult",
+WORD_COLS = ["word", "kind", "dialect", "pool", "meaning_key", "meaning_text", "time_hours", "pay_mult",
              "risk", "p_hit", "day_rules", "hero", "hero_asset_id", "effect", "glyph_id"]
 
 

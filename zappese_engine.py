@@ -48,21 +48,20 @@ def rng_for(*parts) -> random.Random:
     return random.Random(h(*parts))
 
 
-DEFAULT_PAYDAY_HOUR = 9      # Central: when Zappies come back, get paid and new cards open
+DEFAULT_DAY_START_HOUR = 9   # Central: when new cards open for everyone
 
 
-def today_central(now: datetime | None = None, hour: int = DEFAULT_PAYDAY_HOUR) -> date:
-    """The Zappese day. It runs from one payday to the next (9 AM Central by
-    default), so a Zappy sent at 11 PM and one sent at 8 AM the next morning
-    are on the same day's cards and come back together."""
+def today_central(now: datetime | None = None, hour: int = DEFAULT_DAY_START_HOUR) -> date:
+    """The Zappese day. New cards open at 9 AM Central (by default) for
+    everyone, so the day runs from one 9 AM to the next: a card dealt at
+    8 AM is still yesterday's."""
     local = (now or datetime.now(timezone.utc)).astimezone(CENTRAL)
     return (local - timedelta(hours=int(hour))).date()
 
 
-def payday_after(day: date, hour: int = DEFAULT_PAYDAY_HOUR, days: int = 1) -> datetime:
-    """UTC time of the payday that ends this Zappese day (or a later one)."""
-    local = datetime.combine(day + timedelta(days=days), datetime.min.time(), tzinfo=CENTRAL) \
-        + timedelta(hours=int(hour))
+def day_start(day: date, hour: int = DEFAULT_DAY_START_HOUR) -> datetime:
+    """UTC time this Zappese day's cards opened."""
+    local = datetime.combine(day, datetime.min.time(), tzinfo=CENTRAL) + timedelta(hours=int(hour))
     return local.astimezone(timezone.utc)
 
 
@@ -126,17 +125,16 @@ EFFECTS: dict[str, dict] = {
     "lock_middle":   {"desc": "Locks the payout to the middle: no jackpot, no zero", "params": {"units": 0.5}},
     "reroll_miss":   {"desc": "A miss rolls again", "params": {"times": 1}},
     "jackpot_mult":  {"desc": "Jackpots pay more than usual", "params": {"mult": 3.0}},
-    "pack_bonus":    {"desc": "Pays more for each other Zappy the holder sends out the same day",
+    "pack_bonus":    {"desc": "Pays more for each other Zappy the holder has out at the same time",
                       "params": {"per_job": 0.25, "cap": 1.0}},
-    "sure_thing":    {"desc": "A job that can't miss", "params": {"units": 0.6}},
+    "sure_thing":    {"desc": "A long shift that can't miss", "params": {"hours": 12, "units": 0.6}},
     "big_or_normal": {"desc": "Half the time a big hit, otherwise a normal shift",
                       "params": {"chance": 0.5, "big": 1.8}},
     "steady_others": {"desc": "Lowers the risk on the holder's other cards that day", "params": {"boost": 0.15}},
-    "drip":          {"desc": "Pays a small drip for every hour it's away, so sending it early pays more",
-                      "params": {"per_hour": 0.02}},
+    "drip":          {"desc": "Pays a small drip for every hour it's away", "params": {"per_hour": 0.05}},
     "frenzy":        {"desc": "Pays more the more other holders missed today", "params": {"per_miss": 0.02, "cap": 1.5}},
     "foreign_word":  {"desc": "Its report carries a word from a dialect the holder doesn't own", "params": {}},
-    "half_time":     {"desc": "Its report comes back early, a few hours after it's sent", "params": {"hours": 4}},
+    "half_time":     {"desc": "Comes back in half the usual time", "params": {}},
     "flat":          {"desc": "A flat bonus with no luck involved", "params": {"units": 0.55}},
     "miss_streak":   {"desc": "Pays more for each miss in a row the holder has had",
                       "params": {"per_miss": 0.25, "cap": 1.5}},
@@ -432,15 +430,20 @@ def press_snapshot(lex: Lexicon, word: str, day: date) -> dict:
     m = lex.meaning_of(word, day)
     w = lex.words[word]
     weekday = day.weekday()
+    hours = float(m.time_hours)
     pay = float(m.pay_mult)
     rules = m.day_rules or {}
     pay *= float((rules.get("pay") or {}).get(str(weekday), rules.get("pay_else", 1.0)))
+    hrs_rule = (rules.get("hours") or {}).get(str(weekday))
+    if hrs_rule:
+        hours = float(hrs_rule)
     eff = effective_effect(lex, w, day) if w.kind == "hero" else {}
-    # Every Zappy comes back at the next payday. Only an early-return word
-    # brings its report back sooner (the Zappy still works once a day).
-    early = float(eff.get("hours", 4)) if eff.get("type") == "half_time" else None
+    if eff.get("type") == "sure_thing":
+        hours = float(eff.get("hours", 12))
+    if eff.get("type") == "half_time":
+        hours = max(0.5, hours / 2)
     return {
-        "meaning_key": m.meaning_key, "kind": w.kind, "early_hours": early, "pay": round(pay, 4),
+        "meaning_key": m.meaning_key, "kind": w.kind, "hours": hours, "pay": round(pay, 4),
         "risk": m.risk, "p_hit": float(m.p_hit), "p_jack": RISK_ODDS.get(m.risk, .03),
         "effect": eff, "weekday": weekday,
     }
@@ -453,7 +456,7 @@ def press_snapshot(lex: Lexicon, word: str, day: date) -> dict:
 def resolve_job(snap: dict, settings: dict, ctx: dict, rng: random.Random) -> dict:
     """What came back. Amounts are in ALGO.
 
-    ctx: {"active_jobs": n, "misses_today": n, "miss_streak": n, "steady_boost": x, "hours_away": h}
+    ctx: {"active_jobs": n, "misses_today": n, "miss_streak": n, "steady_boost": x}
     Returns {"band": "miss"|"paid"|"jackpot"|"small", "units": float, "algo": float,
              "parts": [float] | None, "outcome": outcome key, "early": bool}
     """
@@ -505,7 +508,7 @@ def resolve_job(snap: dict, settings: dict, ctx: dict, rng: random.Random) -> di
     if units and bonus:
         units *= 1 + bonus
     if et == "drip":
-        units += float(eff.get("per_hour", .02)) * float(ctx.get("hours_away", 12))
+        units += float(eff.get("per_hour", .1)) * float(snap["hours"])
         if band == "miss":
             band = "small"
 
@@ -532,14 +535,12 @@ def resolve_job(snap: dict, settings: dict, ctx: dict, rng: random.Random) -> di
 # Reports
 # ─────────────────────────────────────────────
 
-def number_tokens(lex: Lexicon, units: float) -> list[str]:
-    """Number words count how big the payout was, in half shares of a normal
-    payout (a 1x payout is 2, a jackpot can be 8 and more). A miss has none.
-    It's the one foothold: it lines up with the readable payout line."""
-    n = int(round(float(units or 0) * 2))
+def number_tokens(lex: Lexicon, hours: float) -> list[str]:
+    n = max(1, int(round(hours)))
+    top = max(lex.numbers) if lex.numbers else 8
     out = []
     while n > 0:
-        step = min(8, n)
+        step = min(top, n)
         if lex.numbers.get(step):
             out.append(lex.numbers[step])
         n -= step
@@ -547,7 +548,7 @@ def number_tokens(lex: Lexicon, units: float) -> list[str]:
 
 
 def build_report(lex: Lexicon, *, word: str, glyph_text: str | None, dialect: str, outcome: str,
-                 units: float, day: date, rng: random.Random, settings: dict,
+                 hours: float, day: date, rng: random.Random, settings: dict,
                  extra_tokens: list[str] | None = None) -> tuple[str, bool]:
     """Spelled Zappese for a returned job. Returns (text, rosetta_shown).
 
@@ -566,7 +567,7 @@ def build_report(lex: Lexicon, *, word: str, glyph_text: str | None, dialect: st
 
     outs = lex.outcomes.get(outcome) or lex.outcomes.get("out:paid") or []
     out_token = rng.choice(outs) if outs else None
-    nums = number_tokens(lex, units)
+    nums = number_tokens(lex, hours)
 
     order = (lex.secrets.get("dialect_orders") or {}).get(dialect, "JON")
     slots = {"J": [job_token] if job_token else [], "O": [out_token] if out_token else [],
