@@ -51,6 +51,10 @@ STROKES: dict[str, dict] = {
     "bowl":        {"kind": "arc", "c": (0, 2, 7, 0, 180)},
 }
 STROKE_NAMES = list(STROKES)
+# Strokes new glyphs are built from. The hook is left out: it sat across the
+# middle of too many glyphs and made them look bunched (Dan, Jan 2027). It
+# stays in STROKES so glyphs already in Supabase still draw.
+BUILD_STROKES = [s for s in STROKE_NAMES if s != "hook"]
 
 GRID_HALF = 12           # the glyph box is 24 units wide
 DOT_CLEARANCE = 6        # a dot's centre sits at least a quarter of the width from every stroke
@@ -177,10 +181,56 @@ def _redundant(strokes) -> bool:
     return any(pair <= s for pair in OVERLAPS)
 
 
+def _segments(name):
+    return [(a, b) for line in _stroke_polylines(name) for a, b in zip(line, line[1:])]
+
+
+def _side_by_side(a: str, b: str, gap: float = 1.2, max_angle: float = 20, step: float = 0.5) -> float:
+    """How many grid units of stroke a run right alongside stroke b (close and
+    nearly parallel). Crossings and joins don't count; a bar sitting on top of
+    another bar, or a bowl hugging a bar, does."""
+    total = 0.0
+    sb = _segments(b)
+    for p0, p1 in _segments(a):
+        length = math.dist(p0, p1)
+        n = max(1, int(length / step))
+        ang = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+        for i in range(n):
+            t = (i + .5) / n
+            p = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+            d, (q0, q1) = min((_dist_point_segment(p, q0, q1), (q0, q1)) for q0, q1 in sb)
+            if d < gap:
+                diff = abs(math.degrees(ang - math.atan2(q1[1] - q0[1], q1[0] - q0[0]))) % 180
+                if min(diff, 180 - diff) < max_angle:
+                    total += length / n
+    return total
+
+
+# No two strokes may run side by side for more than this many grid units.
+MAX_SIDE_BY_SIDE = 3.0
+
+
+# Rings crowd whatever sits around them: never two rings, never a ring inside
+# a bowl or a cup, and a glyph with a ring has three strokes at most.
+RINGS = {"ring", "ring_top"}
+CROWDED_PAIRS = {frozenset(p) for p in [("ring", "ring_top"), ("ring", "bowl"), ("ring", "cup")]}
+
+
+def bunched(strokes) -> bool:
+    """True if the glyph would look bunched together: two strokes running close
+    alongside each other, rings crowding other strokes, or too much at once."""
+    s = set(strokes)
+    if any(pair <= s for pair in CROWDED_PAIRS):
+        return True
+    if s & RINGS and len(s) > 3:
+        return True
+    return any(_side_by_side(a, b) > MAX_SIDE_BY_SIDE for a in strokes for b in strokes if a != b)
+
+
 def _random_spec(rng: random.Random) -> dict:
     while True:
-        strokes = sorted(rng.sample(STROKE_NAMES, rng.choice([2, 2, 3, 3, 3, 4])))
-        if not _redundant(strokes):
+        strokes = sorted(rng.sample(BUILD_STROKES, rng.choice([2, 2, 3, 3, 3, 4])))
+        if not _redundant(strokes) and not bunched(strokes):
             break
     dot = None
     if rng.random() < 0.35:
@@ -197,7 +247,7 @@ def _lookalike(spec: dict, rng: random.Random) -> dict | None:
         move = rng.choice(["add", "drop", "dot"])
         new = {"strokes": list(strokes), "dot": spec.get("dot")}
         if move == "add" and len(strokes) < 4:
-            extra = rng.choice([s for s in STROKE_NAMES if s not in strokes])
+            extra = rng.choice([s for s in BUILD_STROKES if s not in strokes])
             new["strokes"] = sorted(strokes + [extra])
         elif move == "drop" and len(strokes) > 2:
             new["strokes"].remove(rng.choice(strokes))
@@ -213,7 +263,7 @@ def _lookalike(spec: dict, rng: random.Random) -> dict | None:
             continue
         if new["dot"] and not dot_clear(new["dot"], new["strokes"]):
             continue
-        if _redundant(new["strokes"]):
+        if _redundant(new["strokes"]) or bunched(new["strokes"]):
             continue
         if new != spec:
             return new
