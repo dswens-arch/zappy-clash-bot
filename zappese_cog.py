@@ -32,14 +32,17 @@ import io
 import json
 import os
 import random
+import re
 import secrets as pysecrets
 from datetime import date, datetime, timedelta, timezone
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 import poll_gate
+import zappese_card as ZC
 import zappese_engine as E
 import zappese_glyphs as G
 from algorand_lookup import (HERO_ASSET_IDS, HERO_IMAGES, KING_ASA, get_last_known_wallet_result,
@@ -92,6 +95,9 @@ def _parse_day(s: str) -> date | None:
         return datetime.strptime(s, "%Y%m%d").date()
     except ValueError:
         return None
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _fallback_label(gid: int | None, hand: int) -> str:
@@ -189,6 +195,7 @@ class ZappeseCog(commands.Cog):
         self._loaded_at: datetime | None = None
         self._lock = asyncio.Lock()
         self._upload_task: asyncio.Task | None = None
+        self._pics: dict[str, bytes] = {}
 
     async def cog_load(self):
         self.bot.add_dynamic_items(GlyphButton)
@@ -283,6 +290,99 @@ class ZappeseCog(commands.Cog):
 
     # ── cards ────────────────────────────────────────────────────────────────
 
+    async def picture(self, url: str | None) -> bytes | None:
+        """A Zappy's picture. Most live in this repo's zappy-images-full/ folder."""
+        if not url:
+            return None
+        if url in self._pics:
+            return self._pics[url]
+        data = None
+        local = os.path.join(_HERE, "zappy-images-full", os.path.basename(url.split("?")[0]))
+        if os.path.exists(local):
+            data = await asyncio.to_thread(lambda: open(local, "rb").read())
+        else:
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    async with sess.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
+                        if r.status == 200:
+                            data = await r.read()
+            except Exception as e:
+                print(f"[zappese] picture failed {url}: {e}")
+        if data:
+            if len(self._pics) > 400:
+                self._pics.clear()
+            self._pics[url] = data
+        return data
+
+    def _glyph(self, gid, hand) -> tuple[dict, int]:
+        return self.glyph_specs.get(int(gid), {}), int(hand or 0)
+
+    async def card_file(self, holding: dict, card: dict, test: bool, pressed: dict | None = None) -> discord.File | None:
+        """The drawn card, or None if drawing fails (the text embed stands in)."""
+        try:
+            glyphs = [self._glyph(b["glyph"], b["hand"]) for b in card["buttons"]]
+            idx = None
+            if pressed:
+                pg, ph = pressed.get("pressed_glyph"), int(pressed.get("pressed_hand") or 0)
+                idx = next((i for i, b in enumerate(card["buttons"])
+                            if int(b["glyph"]) == int(pg) and int(b["hand"]) == ph),
+                           next((i for i, b in enumerate(card["buttons"]) if int(b["glyph"]) == int(pg)), None))
+            pic = await self.picture(holding.get("image_url"))
+            png = await asyncio.to_thread(ZC.job_card, zappy_name=holding["name"], line=card["line"],
+                                          picture=pic, glyphs=glyphs, pressed=idx, test=test,
+                                          seed=int(holding["asset_id"]))
+            return discord.File(io.BytesIO(png), filename="zappese_card.png")
+        except Exception as e:
+            print(f"[zappese] card art failed: {e}")
+            return None
+
+    async def send_card(self, interaction, holding, card, test, day=None, slot=None, pressed=None):
+        view = self.card_view(day, slot, holding, card) if pressed is None else None
+        f = await self.card_file(holding, card, test, pressed)
+        kw = {"ephemeral": True}
+        if view:
+            kw["view"] = view
+        if f:
+            await interaction.followup.send(file=f, **kw)
+        else:
+            await interaction.followup.send(embed=self.card_embed(holding, card, test, pressed), **kw)
+
+    def _report_tokens(self, row: dict) -> list:
+        """Split a report into words and glyphs so the slip can draw the glyphs."""
+        text = row.get("report_text") or ""
+        back = {v: (int(g), int(h)) for g, hands in self.emoji.items() for h, v in hands.items()}
+        own = _fallback_label(row.get("pressed_glyph"), int(row.get("pressed_hand") or 0)) \
+            if row.get("pressed_glyph") is not None else None
+        out = []
+        for part in re.split(r"(<a?:\w+:\d+>)", text):
+            if not part:
+                continue
+            if part in back and back[part][0] in self.glyph_specs:
+                out.append(self._glyph(*back[part]))
+            elif own and own in part:
+                for i, bit in enumerate(part.split(own)):
+                    if i:
+                        out.append(self._glyph(row["pressed_glyph"], row.get("pressed_hand")))
+                    if bit.strip():
+                        out.append(bit)
+            else:
+                out.append(part)
+        return out
+
+    async def report_file(self, row: dict, payout_line: str, extras: list[str], n: int) -> discord.File | None:
+        try:
+            meta = row.get("meta") or {}
+            pic = await self.picture(meta.get("image_url"))
+            png = await asyncio.to_thread(ZC.report_card, zappy_name=row.get("zappy_name") or "",
+                                          report=self._report_tokens(row), payout=payout_line, picture=pic,
+                                          extras=extras, test=bool(row.get("test")),
+                                          paid=float(row.get("payout") or 0) > 0,
+                                          seed=int(row.get("zappy_asset_id") or 0))
+            return discord.File(io.BytesIO(png), filename=f"zappese_report_{n}.png")
+        except Exception as e:
+            print(f"[zappese] report art failed: {e}")
+            return None
+
     def card_embed(self, holding: dict, card: dict, test: bool, pressed: dict | None = None) -> discord.Embed:
         desc = f"*{card['line']}*"
         if pressed:
@@ -342,10 +442,9 @@ class ZappeseCog(commands.Cog):
             card = E.build_card(lex, hd, day)
             pressed = done.get(c["slot"])
             if pressed and int(pressed["zappy_asset_id"]) == int(hd["asset_id"]):
-                await interaction.followup.send(embed=self.card_embed(hd, card, test, pressed), ephemeral=True)
+                await self.send_card(interaction, hd, card, test, pressed=pressed)
             else:
-                await interaction.followup.send(embed=self.card_embed(hd, card, test),
-                                                view=self.card_view(day, c["slot"], hd, card), ephemeral=True)
+                await self.send_card(interaction, hd, card, test, day=day, slot=c["slot"])
 
     async def handle_press(self, interaction: discord.Interaction, day_s: str, slot: int, asset_id: int, index: int):
         day = _parse_day(day_s)
@@ -416,7 +515,11 @@ class ZappeseCog(commands.Cog):
             return
         poll_gate.wake(GATE)
         try:
-            await interaction.edit_original_response(embed=self.card_embed(hd, card, test, row), view=None)
+            f = await self.card_file(hd, card, test, row)
+            if f:
+                await interaction.edit_original_response(attachments=[f], embed=None, view=None)
+            else:
+                await interaction.edit_original_response(embed=self.card_embed(hd, card, test, row), view=None)
         except discord.HTTPException:
             pass
         if not test and self.channel():
@@ -469,8 +572,7 @@ class ZappeseCog(commands.Cog):
         items.pop("updated_at", None)
         await self._save_items(items)
         new = E.build_card(lex, target, day)
-        await interaction.followup.send(embed=self.card_embed(target, new, test),
-                                        view=self.card_view(day, slot, target, new), ephemeral=True)
+        await self.send_card(interaction, target, new, test, day=day, slot=slot)
 
     @swap_cmd.autocomplete("zappy")
     async def swap_auto(self, interaction: discord.Interaction, current: str):
@@ -803,21 +905,34 @@ class ZappeseCog(commands.Cog):
             ch = self.bot.get_channel(ch_id)
             if not ch:
                 continue
-            lines = []
-            for r in rows:
+            lines, files = [], []
+            for n, r in enumerate(rows):
                 pay = float(r.get("payout") or 0)
-                line = f"**{discord.utils.escape_markdown(r.get('zappy_name') or '')}**: *{r.get('report_text')}*\n"
                 if r.get("kind") == "part":
-                    line += f"+{pay:g} ALGO" if pay else "Nothing this time"
+                    pay_line = f"+{pay:g} ALGO" if pay else "Nothing this time"
                 else:
                     parts = (r.get("meta") or {}).get("parts")
-                    line += (f"+{pay:g} ALGO now, more on each of the next two days" if parts and pay
-                             else (f"+{pay:g} ALGO" if pay else "Nothing this time"))
+                    pay_line = (f"+{pay:g} ALGO now, more on each of the next two days" if parts and pay
+                                else (f"+{pay:g} ALGO" if pay else "Nothing this time"))
+                extras_txt, extras_md = [], []
                 if r.get("nft_name"):
-                    line += f"\n🎁 Found **{r['nft_name']}**! Opt in to the ASA and run `/claimnft` to collect it."
+                    extras_txt.append(f"Found {r['nft_name']}! Opt in to the ASA and run /claimnft to collect it.")
+                    extras_md.append(f"🎁 Found **{r['nft_name']}**! Opt in to the ASA and run `/claimnft` to collect it.")
                 if r.get("translator"):
-                    line += "\n📜 Found a Zappy Translator! Use `/zappese translate` to read one word."
-                lines.append(line)
+                    extras_txt.append("Found a Zappy Translator! Use /zappese translate to read one word.")
+                    extras_md.append("📜 Found a Zappy Translator! Use `/zappese translate` to read one word.")
+                line = f"**{discord.utils.escape_markdown(r.get('zappy_name') or '')}**: *{r.get('report_text')}*\n"
+                lines.append(line + "\n".join([pay_line] + extras_md))
+                files.append(await self.report_file(r, pay_line, extras_txt, n))
+            if files and all(files):
+                # Drawn slips, ten to a message (Discord's limit)
+                for i in range(0, len(files), 10):
+                    try:
+                        await ch.send(content=f"<@{uid}>" if i == 0 else None, files=files[i:i + 10],
+                                      allowed_mentions=QUIET)
+                    except discord.HTTPException as e:
+                        print(f"[zappese] couldn't post report: {e}")
+                continue
             embed = discord.Embed(description="\n\n".join(lines)[:4000], color=GOLD)
             if test:
                 embed.set_footer(text="Zappese test mode: no ALGO or NFTs sent")
