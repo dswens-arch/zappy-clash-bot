@@ -16,7 +16,7 @@ Setup (see zappese_setup.sql, then the private seed file):
   5. Admins can play right away in test mode (fast timers, never pays).
   6. /zappese-admin switch on  when it should go live for everyone.
 
-Players:  /zappese cards · swap · history · translate · give
+Players:  /zappese cards · swap · history · translate · give · glyph
 Heroes:   /zappese-admin hero-word gives a newly finished Hero its word,
           with no code change. /zappese-admin hero-words lists who's missing.
 
@@ -142,6 +142,39 @@ class GlyphButton(discord.ui.DynamicItem[discord.ui.Button], template=r"zpx:(?P<
             await interaction.response.send_message("Zappese isn't running right now.", ephemeral=True)
             return
         await cog.handle_press(interaction, self.day, self.slot, self.asset_id, self.index)
+
+
+class ShareGlyphSelect(discord.ui.Select):
+    """Pick one of the glyphs you've seen on your own cards, to post it."""
+
+    def __init__(self, cog: "ZappeseCog", seen: list[dict]):
+        self.cog = cog
+        self.seen = seen
+        options = []
+        for i, g in enumerate(seen[:25]):
+            em = cog.emoji_text(g["glyph"], g["hand"])
+            options.append(discord.SelectOption(
+                label=f"Seen {g['day']} on {g['zappy']}"[:100], value=str(i),
+                emoji=discord.PartialEmoji.from_str(em) if em else None,
+                description="The one you pressed" if g["pressed"] else None))
+        super().__init__(placeholder="Which glyph do you want to show?", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        g = self.seen[int(self.values[0])]
+        png = await asyncio.to_thread(G.glyph_png, self.cog.glyph_specs.get(int(g["glyph"]), {}), int(g["hand"]), 128)
+        await interaction.response.edit_message(content="Posted.", view=None)
+        try:
+            await interaction.channel.send(f"{interaction.user.mention} saw this glyph:",
+                                           file=discord.File(io.BytesIO(png), filename="glyph.png"),
+                                           allowed_mentions=QUIET)
+        except discord.HTTPException:
+            await interaction.followup.send("I couldn't post in this channel.", ephemeral=True)
+
+
+class ShareGlyphView(discord.ui.View):
+    def __init__(self, cog: "ZappeseCog", seen: list[dict]):
+        super().__init__(timeout=180)
+        self.add_item(ShareGlyphSelect(cog, seen))
 
 
 class ZappeseCog(commands.Cog):
@@ -445,6 +478,31 @@ class ZappeseCog(commands.Cog):
         cur = (current or "").lower()
         hits = [x for x in holdings if cur in x["name"].lower()][:25]
         return [app_commands.Choice(name=x["name"][:100], value=str(x["asset_id"])) for x in hits]
+
+    @zappese.command(name="glyph", description="Post a glyph you've seen on your cards, to talk about it")
+    async def glyph_cmd(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.load()
+        uid = str(interaction.user.id)
+        res = await self._q(lambda: self.db.table("zappese_jobs").select(
+            "zappy_name,card_date,shown_words,pressed_glyph,pressed_hand")
+            .eq("discord_user_id", uid).eq("kind", "job").order("started_at", desc=True).limit(40).execute())
+        seen, have = [], set()
+        for r in res.data or []:
+            hand = int(r.get("pressed_hand") or 0)
+            day = datetime.fromisoformat(r["card_date"]).strftime("%b %-d")
+            glyphs = [r.get("pressed_glyph")] + [b.get("glyph") for b in r.get("shown_words") or []]
+            for gid in glyphs:
+                if gid is None or (int(gid), hand) in have or int(gid) not in self.glyph_specs:
+                    continue
+                have.add((int(gid), hand))
+                seen.append({"glyph": int(gid), "hand": hand, "day": day, "zappy": r.get("zappy_name") or "a Zappy",
+                             "pressed": gid == r.get("pressed_glyph")})
+        if not seen:
+            await interaction.followup.send("You haven't seen any glyphs yet. Try `/zappese cards`.", ephemeral=True)
+            return
+        await interaction.followup.send("Pick a glyph from your own cards. I'll post it here, with nothing about "
+                                        "what it means.", view=ShareGlyphView(self, seen[:25]), ephemeral=True)
 
     # ── history, translate, give ─────────────────────────────────────────────
 
