@@ -1,22 +1,23 @@
 """
-zappese_cog.py — Zappese, a nonsense job game for Zappies holders.
+zappese_cog.py — Zappese, decoding a lost language from a buried archive.
 
-Your Zappy offers you a job in its own language. You press a glyph you can't
-read, wait (from 1 to about 12 hours, set by the word), and read a report you
-can't understand. Each Zappy works once a day; new cards open for everyone at
-9 AM Central, and each job pays as soon as it comes back. The only readable part
-is what came back. Holders crack the language together; the bot never
-confirms a guess.
+Zappese is the language of the first Zappies, carved on tablets in a ruin.
+Each day a holder's Zappies dig up fragments. You press the glyph you think
+the fragment says, your Zappy goes into the archive to decipher it (from 1 to
+about 12 hours, set by the word), and comes back with a recovered fragment,
+still in Zappese, plus any ALGO found in the dig. Each Zappy reads once a day;
+new fragments open for everyone at 9 AM Central. Holders crack the language
+together; the bot never confirms a guess.
 
 Setup (see zappese_setup.sql, then the private seed file):
   1. Run zappese_setup.sql in Supabase, then the private seed SQL.
-  2. Set ZAPPESE_CHANNEL_ID (where clock-outs and reports go) on Railway.
+  2. Set ZAPPESE_CHANNEL_ID (where dig posts and recovered fragments go) on Railway.
   3. /zappese-admin upload-glyphs  (makes the bot-owned glyph emoji)
   4. /zappese-admin glyph-sheet to look them over, reroll-glyph any you dislike.
   5. Admins can play right away in test mode (fast timers, never pays).
   6. /zappese-admin switch on  when it should go live for everyone.
 
-Players:  /zappese cards · swap · history · translate · give · glyph
+Players:  /zappese dig · swap · history · translate · give · glyph
 Heroes:   /zappese-admin hero-word gives a newly finished Hero its word,
           with no code change. /zappese-admin hero-words lists who's missing.
 
@@ -151,7 +152,7 @@ class GlyphButton(discord.ui.DynamicItem[discord.ui.Button], template=r"zpx:(?P<
 
 
 class ShareGlyphSelect(discord.ui.Select):
-    """Pick one of the glyphs you've seen on your own cards, to post it."""
+    """Pick one of the glyphs you've seen on your own fragments, to post it."""
 
     def __init__(self, cog: "ZappeseCog", seen: list[dict]):
         self.cog = cog
@@ -328,7 +329,7 @@ class ZappeseCog(commands.Cog):
                             if int(b["glyph"]) == int(pg) and int(b["hand"]) == ph),
                            next((i for i, b in enumerate(card["buttons"]) if int(b["glyph"]) == int(pg)), None))
             pic = await self.picture(holding.get("image_url"))
-            png = await asyncio.to_thread(ZC.job_card, zappy_name=holding["name"], line=card["line"],
+            png = await asyncio.to_thread(ZC.fragment_card, zappy_name=holding["name"], line=card["line"],
                                           picture=pic, glyphs=glyphs, pressed=idx, test=test,
                                           seed=int(holding["asset_id"]))
             return discord.File(io.BytesIO(png), filename="zappese_card.png")
@@ -373,7 +374,7 @@ class ZappeseCog(commands.Cog):
         try:
             meta = row.get("meta") or {}
             pic = await self.picture(meta.get("image_url"))
-            png = await asyncio.to_thread(ZC.report_card, zappy_name=row.get("zappy_name") or "",
+            png = await asyncio.to_thread(ZC.recovered_card, zappy_name=row.get("zappy_name") or "",
                                           report=self._report_tokens(row), payout=payout_line, picture=pic,
                                           extras=extras, test=bool(row.get("test")),
                                           paid=float(row.get("payout") or 0) > 0,
@@ -415,10 +416,10 @@ class ZappeseCog(commands.Cog):
             return True, True, ""
         return False, False, "Zappese isn't open yet."
 
-    zappese = app_commands.Group(name="zappese", description="Zappese: jobs in a language nobody can read")
+    zappese = app_commands.Group(name="zappese", description="Zappese: decode fragments of a lost language")
 
-    @zappese.command(name="cards", description="Deal today's Zappese cards")
-    async def cards_cmd(self, interaction: discord.Interaction):
+    @zappese.command(name="dig", description="Dig up today's Zappese fragments")
+    async def dig_cmd(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         lex = await self.load()
         if not lex:
@@ -450,7 +451,7 @@ class ZappeseCog(commands.Cog):
         day = _parse_day(day_s)
         today = self.today()
         if day != today:
-            await interaction.response.send_message("That card was for another day. Run `/zappese cards` for today's.",
+            await interaction.response.send_message("That fragment was from another day. Run `/zappese dig` for today's.",
                                                     ephemeral=True)
             return
         await interaction.response.defer()
@@ -468,18 +469,18 @@ class ZappeseCog(commands.Cog):
         cards = E.deal_cards(lex, uid, day, holdings, items.get("swap"))
         dealt = next((c for c in cards if c["slot"] == slot and int(c["holding"]["asset_id"]) == asset_id), None)
         if not dealt:
-            await interaction.followup.send("That card isn't yours today. Run `/zappese cards` for your own.",
+            await interaction.followup.send("That fragment isn't yours. Run `/zappese dig` for your own.",
                                             ephemeral=True)
             return
         hd = dealt["holding"]
         card = E.build_card(lex, hd, day)
         if not 0 <= index < len(card["buttons"]):
-            await interaction.followup.send("That card changed. Run `/zappese cards` again.", ephemeral=True)
+            await interaction.followup.send("That fragment changed. Run `/zappese dig` again.", ephemeral=True)
             return
         btn = card["buttons"][index]
         word = btn["word"] if not btn["decoy"] else E.decoy_target(card, random.Random())
         if not word or word not in lex.words:
-            await interaction.followup.send("That card changed. Run `/zappese cards` again.", ephemeral=True)
+            await interaction.followup.send("That fragment changed. Run `/zappese dig` again.", ephemeral=True)
             return
         snap = E.press_snapshot(lex, word, day)
         etype = (snap.get("effect") or {}).get("type")
@@ -508,7 +509,7 @@ class ZappeseCog(commands.Cog):
         except Exception as e:
             msg = str(e)
             if "duplicate" in msg or "23505" in msg:
-                await interaction.followup.send("That Zappy has already worked today.", ephemeral=True)
+                await interaction.followup.send("That Zappy has already been in the archive today.", ephemeral=True)
             else:
                 print(f"[zappese] press insert failed: {e}")
                 await interaction.followup.send("Something went wrong. Try again in a bit.", ephemeral=True)
@@ -523,13 +524,13 @@ class ZappeseCog(commands.Cog):
         except discord.HTTPException:
             pass
         if not test and self.channel():
-            await self.channel().send(f"<@{uid}> sends **{discord.utils.escape_markdown(hd['name'])}** off.",
+            await self.channel().send(f"<@{uid}> sends **{discord.utils.escape_markdown(hd['name'])}** into the archive.",
                                       allowed_mentions=QUIET)
 
     # ── swap ─────────────────────────────────────────────────────────────────
 
-    @zappese.command(name="swap", description="Once a day, swap one unpressed card for a Zappy you pick")
-    @app_commands.describe(card="Which card to swap (1 is the first)", zappy="The Zappy to send instead")
+    @zappese.command(name="swap", description="Once a day, swap one unread fragment for a Zappy you pick")
+    @app_commands.describe(card="Which fragment to swap (1 is the first)", zappy="The Zappy to read it instead")
     async def swap_cmd(self, interaction: discord.Interaction, card: app_commands.Range[int, 1, 4], zappy: str):
         await interaction.response.defer(ephemeral=True, thinking=True)
         lex = await self.load()
@@ -545,16 +546,16 @@ class ZappeseCog(commands.Cog):
         day = self.today()
         items = await self._items(uid)
         if items.get("last_swap_date") == day.isoformat():
-            await interaction.followup.send("You've already swapped a card today.", ephemeral=True)
+            await interaction.followup.send("You've already swapped a fragment today.", ephemeral=True)
             return
         cards = E.deal_cards(lex, uid, day, holdings, items.get("swap"))
         slot = card - 1
         if slot >= len(cards):
-            await interaction.followup.send(f"You have {len(cards)} card(s) today.", ephemeral=True)
+            await interaction.followup.send(f"You have {len(cards)} fragment(s) today.", ephemeral=True)
             return
         jobs = await self._todays_jobs(uid, day)
         if any(j["card_slot"] == slot for j in jobs):
-            await interaction.followup.send("That card has already been pressed.", ephemeral=True)
+            await interaction.followup.send("That fragment has already been read.", ephemeral=True)
             return
         target = next((x for x in holdings if str(x["asset_id"]) == zappy.strip()), None) or \
             next((x for x in holdings if x["name"].lower() == zappy.strip().lower()), None)
@@ -562,10 +563,10 @@ class ZappeseCog(commands.Cog):
             await interaction.followup.send("Pick one of your own Zappies from the list.", ephemeral=True)
             return
         if any(int(c["holding"]["asset_id"]) == int(target["asset_id"]) for c in cards):
-            await interaction.followup.send("That Zappy is already on one of today's cards.", ephemeral=True)
+            await interaction.followup.send("That Zappy is already on one of today's fragments.", ephemeral=True)
             return
         if any(int(j["zappy_asset_id"]) == int(target["asset_id"]) for j in jobs):
-            await interaction.followup.send("That Zappy has already worked today.", ephemeral=True)
+            await interaction.followup.send("That Zappy has already been in the archive today.", ephemeral=True)
             return
         items.update({"last_swap_date": day.isoformat(),
                       "swap": {"date": day.isoformat(), "slot": slot, "asset_id": int(target["asset_id"])}})
@@ -581,7 +582,7 @@ class ZappeseCog(commands.Cog):
         hits = [x for x in holdings if cur in x["name"].lower()][:25]
         return [app_commands.Choice(name=x["name"][:100], value=str(x["asset_id"])) for x in hits]
 
-    @zappese.command(name="glyph", description="Post a glyph you've seen on your cards, to talk about it")
+    @zappese.command(name="glyph", description="Post a glyph you've seen on your fragments, to talk about it")
     async def glyph_cmd(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.load()
@@ -601,14 +602,14 @@ class ZappeseCog(commands.Cog):
                 seen.append({"glyph": int(gid), "hand": hand, "day": day, "zappy": r.get("zappy_name") or "a Zappy",
                              "pressed": gid == r.get("pressed_glyph")})
         if not seen:
-            await interaction.followup.send("You haven't seen any glyphs yet. Try `/zappese cards`.", ephemeral=True)
+            await interaction.followup.send("You haven't seen any glyphs yet. Try `/zappese dig`.", ephemeral=True)
             return
-        await interaction.followup.send("Pick a glyph from your own cards. I'll post it here, with nothing about "
+        await interaction.followup.send("Pick a glyph from your own fragments. I'll post it here, with nothing about "
                                         "what it means.", view=ShareGlyphView(self, seen[:25]), ephemeral=True)
 
     # ── history, translate, give ─────────────────────────────────────────────
 
-    @zappese.command(name="history", description="Your own past Zappese cards and reports (private)")
+    @zappese.command(name="history", description="Your own past fragments and what came back (private)")
     async def history_cmd(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.load()
@@ -619,7 +620,7 @@ class ZappeseCog(commands.Cog):
             .limit(HISTORY_LIMIT).execute())
         rows = res.data or []
         if not rows:
-            await interaction.followup.send("No Zappese jobs yet. Try `/zappese cards`.", ephemeral=True)
+            await interaction.followup.send("No fragments yet. Try `/zappese dig`.", ephemeral=True)
             return
         lines = []
         for r in rows:
@@ -630,7 +631,7 @@ class ZappeseCog(commands.Cog):
                 lines.append(f"**{day}** · {discord.utils.escape_markdown(r['zappy_name'] or '')} · {g} · away")
                 continue
             pay = float(r.get("payout") or 0)
-            tail = f"+{pay:g} ALGO" if pay else "no ALGO"
+            tail = f"+{pay:g} ALGO found" if pay else "nothing recovered"
             if r.get("nft_name"):
                 tail += f", {r['nft_name']}"
             if r.get("translator"):
@@ -639,11 +640,11 @@ class ZappeseCog(commands.Cog):
                 tail += " (test)"
             lines.append(f"**{day}** · {discord.utils.escape_markdown(r['zappy_name'] or '')} · {g}\n"
                          f"> *{r.get('report_text') or ''}* · {tail}")
-        embed = discord.Embed(title="Your Zappese history", description="\n".join(lines)[:4000], color=GOLD)
+        embed = discord.Embed(title="Your recovered fragments", description="\n".join(lines)[:4000], color=GOLD)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @zappese.command(name="translate", description="Use a Zappy Translator to read one word (private)")
-    @app_commands.describe(word="A spelled Zappese word from a card or report")
+    @app_commands.describe(word="A spelled Zappese word from a fragment or report")
     async def translate_cmd(self, interaction: discord.Interaction, word: str):
         await interaction.response.defer(ephemeral=True, thinking=True)
         lex = await self.load()
@@ -653,7 +654,7 @@ class ZappeseCog(commands.Cog):
         uid = str(interaction.user.id)
         items = await self._items(uid)
         if int(items.get("translators") or 0) <= 0:
-            await interaction.followup.send("You don't have a Zappy Translator. Some jobs bring one back.",
+            await interaction.followup.send("You don't have a Zappy Translator. Some digs turn one up.",
                                             ephemeral=True)
             return
         w = word.strip().lower().strip(".,!?")
@@ -909,11 +910,11 @@ class ZappeseCog(commands.Cog):
             for n, r in enumerate(rows):
                 pay = float(r.get("payout") or 0)
                 if r.get("kind") == "part":
-                    pay_line = f"+{pay:g} ALGO" if pay else "Nothing this time"
+                    pay_line = f"+{pay:g} ALGO found" if pay else "Nothing recovered this time"
                 else:
                     parts = (r.get("meta") or {}).get("parts")
                     pay_line = (f"+{pay:g} ALGO now, more on each of the next two days" if parts and pay
-                                else (f"+{pay:g} ALGO" if pay else "Nothing this time"))
+                                else (f"+{pay:g} ALGO found" if pay else "Nothing recovered this time"))
                 extras_txt, extras_md = [], []
                 if r.get("nft_name"):
                     extras_txt.append(f"Found {r['nft_name']}! Opt in to the ASA and run /claimnft to collect it.")
@@ -965,14 +966,14 @@ class ZappeseCog(commands.Cog):
         opens = E.day_start(today + timedelta(days=1), self.day_start_hour())
         lines = [
             f"**Switched on:** {'yes' if self.settings.get('enabled') else 'no (admins can play in test mode)'}",
-            f"**Next cards open:** <t:{int(opens.timestamp())}:f>",
+            f"**Next fragments open:** <t:{int(opens.timestamp())}:f>",
             f"**Channel:** {f'<#{CHANNEL_ID}>' if self.channel() else 'not set (ZAPPESE_CHANNEL_ID)'}",
             f"**Words:** {sum(kinds.values())} " + (", ".join(f"{v} {k}" for k, v in sorted(kinds.items())) or "none"),
             f"**Glyph emoji uploaded:** {len(need & have)} of {len(need)}",
             f"**Supabase key:** {_key_kind()}" + ("" if _key_kind() in ("service_role", "secret")
                                                    else " (the tables need the service_role / secret key)"),
-            f"**Today:** {len(live_rows)} jobs, {sum(float(r.get('payout') or 0) for r in live_rows):g} ALGO "
-            f"of the {self.settings.get('daily_cap_algo')} cap; {len(rows) - len(live_rows)} test jobs",
+            f"**Today:** {len(live_rows)} digs, {sum(float(r.get('payout') or 0) for r in live_rows):g} ALGO "
+            f"of the {self.settings.get('daily_cap_algo')} cap; {len(rows) - len(live_rows)} test digs",
             f"**Expected ALGO per press:** {E.expected_algo_per_job(lex, self.settings) if lex else 0}",
             f"**Spark Jobs payout scale:** {scale}" + (" (set SPARK_JOBS_PAYOUT_SCALE=0.5 to fund Zappese)"
                                                         if scale in ("1", "1.0") else ""),
@@ -1029,7 +1030,7 @@ class ZappeseCog(commands.Cog):
         zpaid = sum(float(r.get("payout") or 0) for r in zrows)
         per = E.expected_algo_per_job(lex, self.settings) if lex else 0
         await interaction.followup.send(
-            f"**Last 30 days**\nSpark Jobs paid: {spark_line}\nZappese paid: {zpaid:g} ALGO over {len(zrows)} jobs\n"
+            f"**Last 30 days**\nSpark Jobs paid: {spark_line}\nZappese paid: {zpaid:g} ALGO over {len(zrows)} digs\n"
             f"Zappese expects about {per} ALGO a press at today's settings.\n"
             "To keep the two even, Zappese should pay about what Spark Jobs gave up when its payouts were halved. "
             "Change `base_amount` or `odds_scale` with `/zappese-admin set`.", ephemeral=True)
@@ -1177,7 +1178,7 @@ class ZappeseCog(commands.Cog):
     @admin.command(name="hero-word", description="Give a Hero its Old Zappese word (or replace it)")
     @app_commands.describe(hero="The Hero's name as the bot knows it, e.g. Porcupine",
                            word="Its signature word, e.g. kwillzz",
-                           effect="What the word does on a job",
+                           effect="What the word does on a dig",
                            numbers='Optional numbers for the effect as JSON, e.g. {"floor": 0.5}',
                            meaning="Optional plain-English meaning a Translator shows")
     @app_commands.choices(effect=[app_commands.Choice(name=f"{k}: {v['desc']}"[:100], value=k)
@@ -1245,7 +1246,7 @@ class ZappeseCog(commands.Cog):
             f"**{hero_name}** now speaks **{w}** ({effect.value}). Its glyph is #{glyph_id} "
             f"({made} hands uploaded now).{note}", ephemeral=True)
 
-    @admin.command(name="test-reset", description="Clear your own test jobs from today, to test again")
+    @admin.command(name="test-reset", description="Clear your own test digs from today, to test again")
     async def test_reset_cmd(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         uid = str(interaction.user.id)
@@ -1258,7 +1259,7 @@ class ZappeseCog(commands.Cog):
             items["swap"] = None
             items.pop("updated_at", None)
             await self._save_items(items)
-        await interaction.followup.send("Your test jobs from today are cleared.", ephemeral=True)
+        await interaction.followup.send("Your test digs from today are cleared.", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

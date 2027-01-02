@@ -120,18 +120,18 @@ def cap(text: str) -> str:
 # code change. Units are "normal payouts" (one unit = base_amount ALGO).
 # ─────────────────────────────────────────────
 EFFECTS: dict[str, dict] = {
-    "none":          {"desc": "Plays like an ordinary job word", "params": {}},
+    "none":          {"desc": "Plays like an ordinary word", "params": {}},
     "miss_floor":    {"desc": "A miss still pays a small amount instead of nothing", "params": {"floor": 0.4}},
     "lock_middle":   {"desc": "Locks the payout to the middle: no jackpot, no zero", "params": {"units": 0.5}},
     "reroll_miss":   {"desc": "A miss rolls again", "params": {"times": 1}},
     "jackpot_mult":  {"desc": "Jackpots pay more than usual", "params": {"mult": 3.0}},
     "pack_bonus":    {"desc": "Pays more for each other Zappy the holder has out at the same time",
                       "params": {"per_job": 0.25, "cap": 1.0}},
-    "sure_thing":    {"desc": "A long shift that can't miss", "params": {"hours": 12, "units": 0.6}},
-    "big_or_normal": {"desc": "Half the time a big hit, otherwise a normal shift",
+    "sure_thing":    {"desc": "A long dig that can't miss", "params": {"hours": 12, "units": 0.6}},
+    "big_or_normal": {"desc": "Half the time a big hit, otherwise a normal find",
                       "params": {"chance": 0.5, "big": 1.8}},
     "steady_others": {"desc": "Lowers the risk on the holder's other cards that day", "params": {"boost": 0.15}},
-    "drip":          {"desc": "Pays a small drip for every hour it's away", "params": {"per_hour": 0.05}},
+    "drip":          {"desc": "Pays a small drip for every hour it's in the archive", "params": {"per_hour": 0.05}},
     "frenzy":        {"desc": "Pays more the more other holders missed today", "params": {"per_miss": 0.02, "cap": 1.5}},
     "foreign_word":  {"desc": "Its report carries a word from a dialect the holder doesn't own", "params": {}},
     "half_time":     {"desc": "Comes back in half the usual time", "params": {}},

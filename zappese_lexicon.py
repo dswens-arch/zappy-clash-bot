@@ -75,12 +75,12 @@ def _risk_text(risk: str) -> str:
 
 def _hours_name(hours: float) -> str:
     if hours <= 1:
-        return "An errand"
+        return "A quick look"
     if hours <= 3:
-        return "A short shift"
+        return "A shallow dig"
     if hours <= 5:
-        return "A steady shift"
-    return "A long haul"
+        return "A careful dig"
+    return "A deep dig"
 
 
 def _p_hit(pay: float, risk: str, edge: float, jackpot_mult: float = 2.0) -> float:
@@ -106,7 +106,7 @@ def _meanings(rng: random.Random) -> list[dict]:
             pay = max(pay, 1.5)
         edge = round(rng.uniform(.8, 1.2), 3)
         key = f"m{i:02d}"
-        text = (f"{_hours_name(hours)}: about {hours} hour{'s' if hours != 1 else ''} away, "
+        text = (f"{_hours_name(hours)}: about {hours} hour{'s' if hours != 1 else ''} to decipher, "
                 f"pays {pay:g}x when it pays, {_risk_text(risk)}.")
         out.append({"key": key, "hours": hours, "pay": pay, "risk": risk,
                     "p_hit": _p_hit(pay, risk, edge), "text": text})
@@ -209,8 +209,8 @@ def build(seed: str, heroes: list[dict]) -> dict:
                       "meaning_key": f"day{d}b", "time_hours": 3, "pay_mult": 1.0, "risk": "low",
                       "p_hit": _p_hit(1.0, "low", 1.0),
                       "day_rules": {"home": d, "pay": {str(d): 2.0}, "pay_else": 0.6, "hours": {str(d): 8}},
-                      "meaning_text": f"{WEEKDAYS[d]} rest: an 8-hour shift that pays 2x on {WEEKDAYS[d]}s, "
-                                      f"and a weak short shift on other days."})
+                      "meaning_text": f"{WEEKDAYS[d]} rest: an 8-hour dig that pays 2x on {WEEKDAYS[d]}s, "
+                                      f"and a poor shallow dig on other days."})
 
     # Outcome and number words (reports only).
     for key, n in OUTCOMES.items():
@@ -222,7 +222,7 @@ def build(seed: str, heroes: list[dict]) -> dict:
                               "out:small": "A little something.", "out:parts": "Paid in parts."}[key]})
     for n in range(1, 13):
         words.append({"word": new_word(2, 6), "kind": "number", "dialect": "any", "pool": "report",
-                      "meaning_key": f"num:{n}", "meaning_text": f"The number {n} (hours away)."})
+                      "meaning_key": f"num:{n}", "meaning_text": f"The number {n} (hours in the archive)."})
 
     # Hero words.
     for hw in heroes:

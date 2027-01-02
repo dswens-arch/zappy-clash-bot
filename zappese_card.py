@@ -1,8 +1,8 @@
 """
 zappese_card.py
 ---------------
-Pillow art for Zappese: the job card a holder is dealt, the same card once
-a glyph is pressed, and the report a Zappy brings back.
+Pillow art for Zappese: the fragment a holder digs up, the same fragment
+once a glyph is pressed, and the recovered fragment a Zappy brings back.
 
 Nothing here knows what a word or glyph means. It draws whatever line,
 glyphs and report text it's given.
@@ -110,14 +110,14 @@ def _load_pic(path_or_img, size) -> Image.Image:
 
 
 def _mark(d: ImageDraw.ImageDraw, right: int, y: int, test: bool, color=GOLD_DIM):
-    text = "ZAPPESE · TEST" if test else "ZAPPESE"
+    text = "THE ARCHIVE · TEST" if test else "THE ARCHIVE"
     f = _display(34)
     d.text((right - d.textlength(text, font=f), y), text, font=f, fill=color)
 
 
-def job_card(*, zappy_name: str, line: str, picture, glyphs: list[tuple[dict, int]],
+def fragment_card(*, zappy_name: str, line: str, picture, glyphs: list[tuple[dict, int]],
              pressed: int | None = None, test: bool = False, seed: int = 0) -> bytes:
-    """The card dealt for one Zappy. glyphs = [(spec, hand)] in button order.
+    """The fragment dug up for one Zappy. glyphs = [(spec, hand)] in button order.
     pressed = index of the pressed glyph, for the card after the press."""
     W, H = 880 * S, 460 * S
     img = Image.new("RGBA", (W, H), INK + (255,))
@@ -201,7 +201,7 @@ def _stamp(img: Image.Image, glyph: tuple[dict, int], xy, seed: int):
     img.alpha_composite(st, xy)
 
 
-def report_card(*, zappy_name: str, report: list, payout: str, picture, extras: list[str] = (),
+def recovered_card(*, zappy_name: str, report: list, payout: str, picture, extras: list[str] = (),
                 test: bool = False, seed: int = 0, paid: bool = True) -> bytes:
     """The slip a Zappy brings back: Zappese on paper, payout readable.
     report = tokens in order: a word (str) or a glyph as (spec, hand)."""
@@ -250,7 +250,7 @@ def report_card(*, zappy_name: str, report: list, payout: str, picture, extras: 
     ps = 84 * S
     _rounded_paste(paper, _load_pic(picture, ps), (30 * S, 28 * S), 14 * S)
     pd.text((30 * S + ps + 22 * S, 36 * S), zappy_name, font=_sans(24, "Bold"), fill=PAPER_INK)
-    pd.text((30 * S + ps + 22 * S, 72 * S), "ZAPPESE · TEST" if test else "ZAPPESE",
+    pd.text((30 * S + ps + 22 * S, 72 * S), "RECOVERED FRAGMENT · TEST" if test else "RECOVERED FRAGMENT",
             font=_display(30), fill=(150, 130, 95))
     y = 30 * S + ps + 26 * S
     x = 30 * S
