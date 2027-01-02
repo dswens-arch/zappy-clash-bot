@@ -1,0 +1,3 @@
+# Private Zappese files: the dictionary must never reach this public repo.
+*_private.*
+zappese_seed*.sql

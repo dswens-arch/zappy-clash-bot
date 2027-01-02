@@ -2649,6 +2649,12 @@ async def cmd_claimnft(interaction: discord.Interaction):
                     f"**{result['name']}**! ⚡💼",
                     **image_kwargs,
                 )
+            elif result.get("source") == "zappese":
+                await channel.send(
+                    f"🎁 <@{user_id}> just claimed their Zappese NFT prize: "
+                    f"**{result['name']}**! ⚡📜",
+                    **image_kwargs,
+                )
             else:
                 await channel.send(
                     f"🎉 <@{user_id}> just claimed their Zone 5 NFT prize: "
@@ -4207,6 +4213,12 @@ async def on_ready():
     from bloom_cog import BloomCog
     await bot.add_cog(BloomCog(bot, bot.supabase))
     print("⚡ The Bloom cog loaded")
+
+    # Zappese — nonsense job game for Zappies holders (see zappese_setup.sql;
+    # off for everyone but admins in test mode until /zappese-admin switch on)
+    from zappese_cog import ZappeseCog
+    await bot.add_cog(ZappeseCog(bot, bot.supabase))
+    print("⚡ Zappese cog loaded")
 
     await tree.sync(guild=discord.Object(id=GUILD_ID))
     print(f"✅ Slash commands synced to guild {GUILD_ID}")

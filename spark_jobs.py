@@ -79,8 +79,23 @@ WEEKLY_SHOUTOUT_WEEKDAY = 0  # Monday (datetime.weekday(): Mon=0 ... Sun=6)
 # ─────────────────────────────────────────────
 ALGO_HIT_CHANCE  = {1: 0.040, 2: 0.047, 3: 0.055}
 NFT_HIT_CHANCE   = {1: 0.0025, 2: 0.0034, 3: 0.0045}
-PAYOUT_RANGE     = {1: (0.1, 0.4), 2: (0.2, 0.7), 3: (0.3, 1.0)}
-MAX_SHIFT_PAYOUT = 1.0  # hard cap, ALGO
+
+# Zappese is funded by splitting the Spark Jobs budget: set
+# SPARK_JOBS_PAYOUT_SCALE=0.5 on Railway when Zappese goes live, and every
+# ALGO hit pays half as much (the odds stay the same). Unset = 1.0 = today's
+# payouts, so merging this changes nothing until the variable is set.
+def _payout_scale() -> float:
+    try:
+        scale = float(os.environ.get("SPARK_JOBS_PAYOUT_SCALE", "1.0"))
+    except ValueError:
+        return 1.0
+    return min(max(scale, 0.0), 1.0)
+
+
+PAYOUT_SCALE     = _payout_scale()
+_BASE_RANGE      = {1: (0.1, 0.4), 2: (0.2, 0.7), 3: (0.3, 1.0)}
+PAYOUT_RANGE     = {t: (lo * PAYOUT_SCALE, hi * PAYOUT_SCALE) for t, (lo, hi) in _BASE_RANGE.items()}
+MAX_SHIFT_PAYOUT = 1.0 * PAYOUT_SCALE  # hard cap, ALGO
 
 TIER_NAMES = {1: "Spark", 2: "Flare", 3: "Blaze"}
 
